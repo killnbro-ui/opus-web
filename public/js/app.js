@@ -27,8 +27,14 @@ const uiState = {
   searchQuery: "",
   searchResults: [],
   searchLoading: false,
-  libraryBucket: null, // null | "liked" | "history" | playlistId
+  libraryBucket: null, // null | "liked" | "history" | "ytm_liked" | "ytm_history" | "ytm_pl:<id>" | playlistId
   playlistSort: "recent", // recent | az | count
+  ytmPlaylists: [],
+  ytmPlaylistsLoaded: false,
+  ytmPlaylistsLoading: false,
+  ytmBucketTitle: "",
+  ytmBucketTracks: [],
+  ytmBucketLoading: false,
   npOpen: false,
   npTab: "player", // player | lyrics | queue
   lyricsTrackId: null,
@@ -121,13 +127,44 @@ function setTab(tab) {
   renderMain();
 }
 
+function parseYtmCookieInput(raw) {
+  const txt = (raw || "").trim();
+  if (!txt) return "";
+  // Support DevTools "Copy as cURL" (-b '...' or -H 'cookie: ...')
+  const curlB = txt.match(/(?:^|\s)-b\s+['"]([^'"]+)['"]/i);
+  if (curlB?.[1] && curlB[1].includes("=")) return curlB[1].trim();
+  const curlH = txt.match(/-H\s+['"]cookie:\s*([^'"]+)['"]/i);
+  if (curlH?.[1]) return curlH[1].trim();
+  // Support DevTools "Copy as fetch" ("cookie": "...")
+  const fetchC = txt.match(/["']cookie["']\s*:\s*["']([^"']+)["']/i);
+  if (fetchC?.[1]) return fetchC[1].trim();
+  // Support DevTools "Copy request headers" (multi-line with cookie: ...)
+  const headerLine = txt.match(/^cookie:\s*(.+)$/im);
+  if (headerLine?.[1]) return headerLine[1].trim();
+  // Raw cookie string
+  return txt.replace(/^cookie:\s*/i, "").replace(/^['"]|['"]$/g, "").replace(/[\r\n]+/g, " ").trim();
+}
+
 async function fetchHome(mood = uiState.mood, force = false) {
   if (!force && uiState.homeCache[mood]) return;
   uiState.homeLoading = true;
   if (uiState.tab === "home") renderMain();
   try {
-    const resp = await fetch(`/api/home?mood=${encodeURIComponent(mood)}`);
-    if (resp.ok) {
+    const cookie = store.getYtmCookie();
+    const resp = cookie
+      ? await fetch("/api/home", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-YTM-Cookie": cookie },
+          body: JSON.stringify({ mood }),
+        })
+      : await fetch(`/api/home?mood=${encodeURIComponent(mood)}`);
+
+    if (resp.status === 401 && cookie) {
+      showToast("YouTube Music session expired — reconnect in Settings");
+      // Fallback to unauthenticated feed so Home still loads
+      const fallback = await fetch(`/api/home?mood=${encodeURIComponent(mood)}`);
+      if (fallback.ok) uiState.homeCache[mood] = await fallback.json();
+    } else if (resp.ok) {
       uiState.homeCache[mood] = await resp.json();
     }
   } catch {
@@ -138,27 +175,129 @@ async function fetchHome(mood = uiState.mood, force = false) {
   }
 }
 
-async function runSearch(query) {
+async function fetchYtmPlaylists(force = false) {
+  const cookie = store.getYtmCookie();
+  if (!cookie) return;
+  if (!force && (uiState.ytmPlaylistsLoaded || uiState.ytmPlaylistsLoading)) return;
+  uiState.ytmPlaylistsLoading = true;
+  if (uiState.tab === "library") renderMain();
+  try {
+    const resp = await fetch("/api/library", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-YTM-Cookie": cookie },
+      body: JSON.stringify({ type: "playlists" }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      uiState.ytmPlaylists = data.playlists || [];
+      uiState.ytmPlaylistsLoaded = true;
+    }
+  } catch {
+    // Silent fallback
+  } finally {
+    uiState.ytmPlaylistsLoading = false;
+    if (uiState.tab === "library") renderMain();
+  }
+}
+
+async function openYtmBucket(type, title, browseId = "") {
+  const cookie = store.getYtmCookie();
+  uiState.libraryBucket = type === "playlist" ? `ytm_pl:${browseId}` : `ytm_${type}`;
+  uiState.ytmBucketTitle = title;
+  uiState.ytmBucketTracks = [];
+  uiState.ytmBucketLoading = true;
+  renderMain();
+  try {
+    const resp = await fetch("/api/library", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(cookie ? { "X-YTM-Cookie": cookie } : {}) },
+      body: JSON.stringify({ type, browseId }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      uiState.ytmBucketTracks = data.tracks || [];
+    } else {
+      showToast("Could not load YouTube Music list");
+    }
+  } catch {
+    showToast("Network error loading playlist");
+  } finally {
+    uiState.ytmBucketLoading = false;
+    if (uiState.tab === "library") renderMain();
+  }
+}
+
+let searchDebounceTimer = null;
+let searchReqSeq = 0;
+
+function renderSearchResultsOnly() {
+  const wrap = document.getElementById("searchResultsWrap");
+  if (!wrap) {
+    if (uiState.tab === "search") renderMain();
+    return;
+  }
+  if (uiState.searchLoading) {
+    wrap.innerHTML = `<div class="empty-state"><strong>Searching…</strong>Finding songs on YouTube Music</div>`;
+    return;
+  }
+  if (uiState.searchResults.length) {
+    wrap.innerHTML = `<div id="searchResults" class="track-list">${uiState.searchResults
+      .map((t, i) => renderTrackRow(t, i, uiState.searchResults))
+      .join("")}</div>`;
+    bindTrackList(wrap.querySelector("#searchResults"), uiState.searchResults);
+    return;
+  }
+  if (uiState.searchQuery) {
+    wrap.innerHTML = `<div class="empty-state"><strong>No songs found</strong>Try a different song name or artist</div>`;
+    return;
+  }
+  if (store.state.recentSearches.length) {
+    wrap.innerHTML = `<div class="section-header"><h2 class="section-title">Recent searches</h2></div>
+      <div class="chip-row">${store.state.recentSearches
+        .map((q) => `<button class="chip" data-recent-q="${esc(q)}">${esc(q)}</button>`)
+        .join("")}</div>`;
+    wrap.querySelectorAll("[data-recent-q]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = document.getElementById("searchInput");
+        if (inp) inp.value = btn.dataset.recentQ;
+        runSearch(btn.dataset.recentQ, true);
+      });
+    });
+    return;
+  }
+  wrap.innerHTML = `<div class="empty-state"><strong>Find any song</strong>Search YouTube Music ad-free with lock-screen playback</div>`;
+}
+
+async function runSearch(query, saveHistory = true) {
   const q = (query || "").trim();
   uiState.searchQuery = q;
   if (!q) {
     uiState.searchResults = [];
-    renderMain();
+    uiState.searchLoading = false;
+    renderSearchResultsOnly();
     return;
   }
-  store.addRecentSearch(q);
+  if (saveHistory) store.addRecentSearch(q);
+  const seq = ++searchReqSeq;
   uiState.searchLoading = true;
-  renderMain();
+  renderSearchResultsOnly();
   try {
-    const resp = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+    const cookie = store.getYtmCookie();
+    const resp = await fetch(`/api/search?q=${encodeURIComponent(q)}`, {
+      headers: cookie ? { "X-YTM-Cookie": cookie } : {},
+    });
+    if (seq !== searchReqSeq) return;
     const data = resp.ok ? await resp.json() : { tracks: [] };
     uiState.searchResults = data.tracks || [];
   } catch {
-    showToast("Search failed");
+    if (seq !== searchReqSeq) return;
+    showToast("Search failed — check connection");
     uiState.searchResults = [];
   } finally {
-    uiState.searchLoading = false;
-    renderMain();
+    if (seq === searchReqSeq) {
+      uiState.searchLoading = false;
+      renderSearchResultsOnly();
+    }
   }
 }
 
@@ -204,10 +343,32 @@ function renderMain() {
     const data = uiState.homeCache[uiState.mood];
     const quick = data?.quickPicks || [];
     const mixes = data?.mixes || [];
+    const shelves = data?.shelves || [];
+    const signedIn = store.isYtmSignedIn();
+    const auth = store.state.ytmAuth;
 
     const chipsHtml = MOODS.map(
       (m) => `<button class="chip ${uiState.mood === m.id ? "active" : ""}" data-mood="${m.id}">${m.label}</button>`
     ).join("");
+
+    const accountBannerHtml = signedIn
+      ? `<div class="ytm-connect-banner glass">
+          <div class="ytm-connect-meta">
+            ${auth.avatar ? `<img class="ytm-avatar" src="${esc(auth.avatar)}" alt="" />` : ""}
+            <div style="min-width:0">
+              <div class="ytm-badge"><span class="ytm-dot"></span>Your YouTube Music Feed</div>
+              <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(auth.name)}</div>
+            </div>
+          </div>
+          <button id="refreshFeedBtn" class="pill-action glass">Refresh</button>
+        </div>`
+      : `<div class="ytm-connect-banner glass">
+          <div style="min-width:0">
+            <div style="font-size:13.5px;font-weight:700">Get your personal YouTube Music feed</div>
+            <div style="font-size:12px;color:var(--text-dim);margin-top:2px">Sync Quick Picks, Listen Again, Liked Songs & Playlists</div>
+          </div>
+          <button id="homeConnectYtmBtn" class="pill-action glass" style="flex-shrink:0">Connect</button>
+        </div>`;
 
     const recentGrid = (store.state.history.length ? store.state.history : quick).slice(0, 6);
     const gridHtml = recentGrid.length
@@ -222,28 +383,82 @@ function renderMain() {
           .join("")}</div>`
       : "";
 
+    let feedBodyHtml = "";
+    if (uiState.homeLoading && !quick.length && !shelves.length) {
+      feedBodyHtml = `<div class="empty-state"><strong>Loading music…</strong>${signedIn ? "Syncing your personalized YouTube Music feed" : "Fetching fresh tracks from YouTube Music"}</div>`;
+    } else if (signedIn && uiState.mood === "all" && shelves.length > 0) {
+      feedBodyHtml = shelves
+        .map((sh, sIdx) => {
+          if (sIdx === 0) {
+            return `
+              <div class="section-header">
+                <div>
+                  ${sh.eyebrow ? `<div class="section-eyebrow">${esc(sh.eyebrow)}</div>` : ""}
+                  <h2 class="section-title">${esc(sh.title)}</h2>
+                </div>
+                <button class="pill-action glass" data-play-shelf="${sIdx}">Play all</button>
+              </div>
+              <div class="track-list" data-shelf-list="${sIdx}">${sh.tracks.slice(0, 12).map((t, i) => renderTrackRow(t, i, sh.tracks)).join("")}</div>
+            `;
+          }
+          return `
+            <div class="section-header">
+              <div>
+                ${sh.eyebrow ? `<div class="section-eyebrow">${esc(sh.eyebrow)}</div>` : ""}
+                <h2 class="section-title">${esc(sh.title)}</h2>
+              </div>
+              <button class="pill-action glass" data-play-shelf="${sIdx}">Play all</button>
+            </div>
+            <div class="shelf-scroll" data-shelf-scroll="${sIdx}">
+              ${sh.tracks
+                .map(
+                  (t, i) => `
+                <div class="shelf-card ${engine.currentTrack?.id === t.id ? "playing" : ""}" data-shelf-idx="${sIdx}" data-track-idx="${i}">
+                  <img src="${esc(t.thumbnail || "/icons/icon-192.png")}" loading="lazy" alt="" />
+                  <div class="shelf-card-title">${esc(t.title)}</div>
+                  <div class="shelf-card-sub">${esc(t.channel)}</div>
+                </div>`
+                )
+                .join("")}
+            </div>
+          `;
+        })
+        .join("");
+    } else {
+      feedBodyHtml = `
+        <div class="section-header">
+          <div>
+            <div class="section-eyebrow">START RADIO FROM A SONG</div>
+            <h2 class="section-title">Quick picks</h2>
+          </div>
+          ${quick.length ? `<button id="playAllQuick" class="pill-action glass">Play all</button>` : ""}
+        </div>
+        <div id="quickList" class="track-list">${quick.map((t, i) => renderTrackRow(t, i, quick)).join("")}</div>
+        ${
+          mixes.length
+            ? `<div class="section-header"><div><h2 class="section-title">More mixes</h2></div></div>
+               <div id="mixList" class="track-list">${mixes.map((t, i) => renderTrackRow(t, i, mixes)).join("")}</div>`
+            : ""
+        }
+      `;
+    }
+
     main.innerHTML = `
+      ${accountBannerHtml}
       <div class="chip-row">${chipsHtml}</div>
       ${gridHtml}
-      <div class="section-header">
-        <div>
-          <div class="section-eyebrow">START RADIO FROM A SONG</div>
-          <h2 class="section-title">Quick picks</h2>
-        </div>
-        ${quick.length ? `<button id="playAllQuick" class="pill-action glass">Play all</button>` : ""}
-      </div>
-      ${
-        uiState.homeLoading && !quick.length
-          ? `<div class="empty-state"><strong>Loading music…</strong>Fetching fresh tracks from YouTube Music</div>`
-          : `<div id="quickList" class="track-list">${quick.map((t, i) => renderTrackRow(t, i, quick)).join("")}</div>`
-      }
-      ${
-        mixes.length
-          ? `<div class="section-header"><div><h2 class="section-title">More mixes</h2></div></div>
-             <div id="mixList" class="track-list">${mixes.map((t, i) => renderTrackRow(t, i, mixes)).join("")}</div>`
-          : ""
-      }
+      ${feedBodyHtml}
     `;
+
+    const connBtn = main.querySelector("#homeConnectYtmBtn");
+    if (connBtn) connBtn.addEventListener("click", openYtmLoginModal);
+    const refBtn = main.querySelector("#refreshFeedBtn");
+    if (refBtn) {
+      refBtn.addEventListener("click", () => {
+        showToast("Refreshing your feed…");
+        fetchHome(uiState.mood, true);
+      });
+    }
 
     main.querySelectorAll("[data-mood]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -258,6 +473,24 @@ function renderMain() {
         if (recentGrid[i]) engine.playTrack(recentGrid[i], recentGrid, i);
       });
     });
+    main.querySelectorAll("[data-play-shelf]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sh = shelves[Number(btn.dataset.playShelf)];
+        if (sh?.tracks?.length) engine.playTrack(sh.tracks[0], sh.tracks, 0);
+      });
+    });
+    main.querySelectorAll("[data-shelf-list]").forEach((el) => {
+      const sh = shelves[Number(el.dataset.shelfList)];
+      if (sh?.tracks) bindTrackList(el, sh.tracks.slice(0, 12));
+    });
+    main.querySelectorAll(".shelf-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const sh = shelves[Number(card.dataset.shelfIdx)];
+        const tIdx = Number(card.dataset.trackIdx);
+        if (sh?.tracks?.[tIdx]) engine.playTrack(sh.tracks[tIdx], sh.tracks, tIdx);
+      });
+    });
+
     const playAll = main.querySelector("#playAllQuick");
     if (playAll && quick.length) {
       playAll.addEventListener("click", () => engine.playTrack(quick[0], quick, 0));
@@ -269,44 +502,92 @@ function renderMain() {
   } else if (uiState.tab === "search") {
     titleEl.textContent = "Search";
     main.innerHTML = `
-      <form id="searchForm" class="search-box glass">
+      <form id="searchForm" class="search-box glass" action="#">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-        <input id="searchInput" type="search" placeholder="Songs, artists, albums…" value="${esc(uiState.searchQuery)}" autocomplete="off" />
+        <input id="searchInput" type="search" enterkeyhint="search" placeholder="Songs, artists, albums…" value="${esc(uiState.searchQuery)}" autocomplete="off" autocorrect="off" autocapitalize="off" />
+        <button id="searchSubmitBtn" type="submit" class="pill-action glass" style="padding:6px 12px;font-size:12px">Search</button>
       </form>
-      ${
-        uiState.searchLoading
-          ? `<div class="empty-state"><strong>Searching…</strong></div>`
-          : uiState.searchResults.length
-          ? `<div id="searchResults" class="track-list">${uiState.searchResults.map((t, i) => renderTrackRow(t, i, uiState.searchResults)).join("")}</div>`
-          : store.state.recentSearches.length
-          ? `<div class="section-header"><h2 class="section-title">Recent searches</h2></div>
-             <div class="chip-row">${store.state.recentSearches.map((q) => `<button class="chip" data-recent-q="${esc(q)}">${esc(q)}</button>`).join("")}</div>`
-          : `<div class="empty-state"><strong>Find any song</strong>Search YouTube Music ad-free with lock-screen playback</div>`
-      }
+      <div id="searchResultsWrap"></div>
     `;
     const form = main.querySelector("#searchForm");
     const input = main.querySelector("#searchInput");
     form.addEventListener("submit", (e) => {
       e.preventDefault();
+      clearTimeout(searchDebounceTimer);
       input.blur();
-      runSearch(input.value);
+      runSearch(input.value, true);
     });
-    main.querySelectorAll("[data-recent-q]").forEach((btn) => {
-      btn.addEventListener("click", () => runSearch(btn.dataset.recentQ));
+    input.addEventListener("input", () => {
+      clearTimeout(searchDebounceTimer);
+      const val = input.value.trim();
+      if (!val) {
+        runSearch("", false);
+        return;
+      }
+      searchDebounceTimer = setTimeout(() => runSearch(val, false), 420);
     });
-    const resEl = main.querySelector("#searchResults");
-    if (resEl) bindTrackList(resEl, uiState.searchResults);
+    renderSearchResultsOnly();
   } else if (uiState.tab === "library") {
     if (uiState.libraryBucket) {
       renderLibraryDetail(main, titleEl);
       return;
     }
     titleEl.textContent = "Library";
+    const signedIn = store.isYtmSignedIn();
+    if (signedIn && !uiState.ytmPlaylistsLoaded && !uiState.ytmPlaylistsLoading) {
+      fetchYtmPlaylists();
+    }
     const playlists = [...store.state.playlists];
     if (uiState.playlistSort === "az") playlists.sort((a, b) => a.name.localeCompare(b.name));
     else if (uiState.playlistSort === "count") playlists.sort((a, b) => b.tracks.length - a.tracks.length);
 
+    const ytmLibHtml = signedIn
+      ? `
+        <div class="section-header" style="margin-top:4px">
+          <div>
+            <div class="section-eyebrow">YOUTUBE MUSIC ACCOUNT</div>
+            <h2 class="section-title">${esc(store.state.ytmAuth.name)}</h2>
+          </div>
+          <button id="refreshYtmLibBtn" class="pill-action glass">Sync</button>
+        </div>
+        <div class="lib-buckets">
+          <button class="lib-bucket glass" id="ytmLikedBucket">
+            <div style="font-size:20px">★</div>
+            <div class="lib-bucket-title">YT Liked Songs</div>
+            <div class="lib-bucket-sub">From YouTube Music</div>
+          </button>
+          <button class="lib-bucket glass" id="ytmHistoryBucket">
+            <div style="font-size:20px">♪</div>
+            <div class="lib-bucket-title">YT History</div>
+            <div class="lib-bucket-sub">Recently listened</div>
+          </button>
+        </div>
+        ${
+          uiState.ytmPlaylistsLoading && !uiState.ytmPlaylists.length
+            ? `<div class="empty-state" style="padding:18px"><strong>Syncing YouTube playlists…</strong></div>`
+            : uiState.ytmPlaylists.length
+            ? `<div class="track-list" style="margin-bottom:18px">${uiState.ytmPlaylists
+                .map(
+                  (pl, idx) => `
+                <div class="track-row" data-ytm-pl="${idx}">
+                  <img class="track-thumb" src="${esc(pl.thumbnail || "/icons/icon-192.png")}" loading="lazy" alt="" />
+                  <div class="track-meta">
+                    <div class="track-title">${esc(pl.title)}</div>
+                    <div class="track-sub">${esc(pl.subtitle || "YouTube Music Playlist")}</div>
+                  </div>
+                </div>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+      `
+      : "";
+
     main.innerHTML = `
+      ${ytmLibHtml}
+      <div class="section-header" style="margin-top:${signedIn ? "6px" : "0"}">
+        <div><h2 class="section-title">On This Device</h2></div>
+      </div>
       <div class="lib-buckets">
         <button class="lib-bucket glass" data-bucket="liked">
           <div style="font-size:20px">♥</div>
@@ -365,10 +646,52 @@ function renderMain() {
     main.querySelector("#importLocalBtn").addEventListener("click", () => {
       document.getElementById("localAudioInput").click();
     });
+    const ytmLikedBtn = main.querySelector("#ytmLikedBucket");
+    if (ytmLikedBtn) ytmLikedBtn.addEventListener("click", () => openYtmBucket("liked", "YT Liked Songs"));
+    const ytmHistBtn = main.querySelector("#ytmHistoryBucket");
+    if (ytmHistBtn) ytmHistBtn.addEventListener("click", () => openYtmBucket("history", "YT History"));
+    const refYtmLib = main.querySelector("#refreshYtmLibBtn");
+    if (refYtmLib) refYtmLib.addEventListener("click", () => { showToast("Syncing playlists…"); fetchYtmPlaylists(true); });
+    main.querySelectorAll("[data-ytm-pl]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const pl = uiState.ytmPlaylists[Number(el.dataset.ytmPl)];
+        if (pl) openYtmBucket("playlist", pl.title, pl.browseId);
+      });
+    });
   } else if (uiState.tab === "settings") {
     titleEl.textContent = "Settings";
     const s = store.state.settings;
     main.innerHTML = `
+      <div class="settings-group glass">
+        <h3 class="settings-group-title">YouTube Music Account</h3>
+        ${
+          store.isYtmSignedIn()
+            ? `<div class="setting-row">
+                <div class="ytm-connect-meta">
+                  ${store.state.ytmAuth.avatar ? `<img class="ytm-avatar" src="${esc(store.state.ytmAuth.avatar)}" alt="" />` : ""}
+                  <div style="min-width:0">
+                    <div class="setting-label">${esc(store.state.ytmAuth.name)}</div>
+                    <div class="setting-desc">${esc(store.state.ytmAuth.handle || "Connected · Personal feed active")}</div>
+                  </div>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+                <button id="setRefreshYtmBtn" class="pill-action glass">Refresh Feed</button>
+                <button id="setReconnectYtmBtn" class="pill-action glass">Update Cookie</button>
+                <button id="setSignOutYtmBtn" class="pill-action glass" style="color:var(--danger)">Sign Out</button>
+              </div>`
+            : `<div class="setting-row">
+                <div>
+                  <div class="setting-label">Connect Your YouTube Music Feed</div>
+                  <div class="setting-desc">Sync your personal Quick Picks, Listen Again, Liked Songs, and Playlists at $0 cost. Your session stays strictly on your device.</div>
+                </div>
+              </div>
+              <div style="margin-top:6px">
+                <button id="setConnectYtmBtn" class="pill-action glass">Connect YouTube Music</button>
+              </div>`
+        }
+      </div>
+
       <div class="ios-banner glass">
         <strong>iPhone Lock-Screen & Background Playback</strong>
         For the smoothest native feel on iPhone, tap Safari's <b>Share</b> button → <b>Add to Home Screen</b>, then launch Opus from your Home Screen. Audio stays playing when minimized or locked, with full Lock Screen artwork & AirPods controls.
@@ -494,6 +817,31 @@ function renderMain() {
       renderMain();
       showToast(`Crossfade: ${cf.value}s`);
     });
+    const setConn = main.querySelector("#setConnectYtmBtn");
+    if (setConn) setConn.addEventListener("click", openYtmLoginModal);
+    const setReconn = main.querySelector("#setReconnectYtmBtn");
+    if (setReconn) setReconn.addEventListener("click", openYtmLoginModal);
+    const setRef = main.querySelector("#setRefreshYtmBtn");
+    if (setRef) {
+      setRef.addEventListener("click", () => {
+        uiState.homeCache = {};
+        fetchHome("all", true);
+        fetchYtmPlaylists(true);
+        showToast("Syncing your YouTube Music feed…");
+      });
+    }
+    const setOut = main.querySelector("#setSignOutYtmBtn");
+    if (setOut) {
+      setOut.addEventListener("click", () => {
+        store.clearYtmAuth();
+        uiState.homeCache = {};
+        uiState.ytmPlaylists = [];
+        uiState.ytmPlaylistsLoaded = false;
+        fetchHome("all", true);
+        renderMain();
+        showToast("Signed out of YouTube Music");
+      });
+    }
   }
 }
 
@@ -502,7 +850,11 @@ function renderLibraryDetail(main, titleEl) {
   let label = "Library";
   let plObj = null;
 
-  if (uiState.libraryBucket === "liked") {
+  const isYtmBucket = String(uiState.libraryBucket || "").startsWith("ytm_");
+  if (isYtmBucket) {
+    label = uiState.ytmBucketTitle || "YouTube Music";
+    tracks = uiState.ytmBucketTracks || [];
+  } else if (uiState.libraryBucket === "liked") {
     label = "Liked Songs";
     tracks = store.state.liked;
   } else if (uiState.libraryBucket === "history") {
@@ -524,7 +876,9 @@ function renderLibraryDetail(main, titleEl) {
       </div>
     </div>
     ${
-      tracks.length
+      isYtmBucket && uiState.ytmBucketLoading
+        ? `<div class="empty-state"><strong>Loading from YouTube Music…</strong>Fetching your tracks</div>`
+        : tracks.length
         ? `<div id="libDetailList" class="track-list">${tracks.map((t, i) => renderTrackRow(t, i, tracks)).join("")}</div>`
         : `<div class="empty-state"><strong>Nothing here yet</strong>Like songs or add tracks from any menu.</div>`
     }
@@ -835,6 +1189,74 @@ function openSleepModal() {
     b.onclick = () => { engine.setSleepTimer(Number(b.dataset.sleep)); closeModal(); };
   });
   document.getElementById("sleepCancel").onclick = closeModal;
+}
+
+function openYtmLoginModal() {
+  openModal(`
+    <h3 class="modal-title">Connect YouTube Music</h3>
+    <ol class="ytm-steps">
+      <li>Open <b>music.youtube.com</b> on your PC/Mac (signed in).</li>
+      <li>Press <b>F12</b> → <b>Network</b> tab → type <b>browse</b> in the filter box (click Home if empty).</li>
+      <li>Right-click any <b>browse</b> request → <b>Copy</b> → <b>Copy as cURL (bash)</b> or <b>Copy as fetch</b>, and paste it below.</li>
+    </ol>
+    <textarea id="ytmCookieInput" class="ytm-textarea" placeholder="Paste Copy as cURL, Copy as fetch, or raw Cookie header here…"></textarea>
+    <div id="ytmLoginErr" style="font-size:12px;color:var(--danger);margin-bottom:8px;display:none"></div>
+    <div class="modal-btn-list">
+      <button id="ytmConnectSubmit" class="modal-btn" style="text-align:center;font-weight:700;background:var(--accent);color:var(--bg)">Connect & Sync Feed</button>
+      <button id="ytmConnectCancel" class="modal-btn" style="text-align:center;opacity:0.7">Cancel</button>
+    </div>
+  `);
+
+  const ta = document.getElementById("ytmCookieInput");
+  const errEl = document.getElementById("ytmLoginErr");
+  const submitBtn = document.getElementById("ytmConnectSubmit");
+  document.getElementById("ytmConnectCancel").onclick = closeModal;
+
+  submitBtn.onclick = async () => {
+    const parsedCookie = parseYtmCookieInput(ta.value);
+    if (!parsedCookie) {
+      errEl.textContent = "Please paste your cURL, fetch, or Cookie header first.";
+      errEl.style.display = "block";
+      return;
+    }
+    errEl.style.display = "none";
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Verifying account…";
+    try {
+      const resp = await fetch("/api/account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-YTM-Cookie": parsedCookie },
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        errEl.textContent = data.error || "Could not verify YouTube Music session.";
+        errEl.style.display = "block";
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Connect & Sync Feed";
+        return;
+      }
+      store.setYtmAuth({
+        cookie: parsedCookie,
+        name: data.name,
+        handle: data.handle,
+        avatar: data.avatar,
+      });
+      uiState.homeCache = {};
+      uiState.ytmPlaylists = [];
+      uiState.ytmPlaylistsLoaded = false;
+      closeModal();
+      showToast(`Connected as ${data.name}`);
+      setTab("home");
+      fetchHome("all", true);
+      fetchYtmPlaylists(true);
+    } catch {
+      errEl.textContent = "Network error — please try again.";
+      errEl.style.display = "block";
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Connect & Sync Feed";
+    }
+  };
 }
 
 // Now Playing Sheet open/close & tabs

@@ -3,7 +3,7 @@
 export const IOS_UA =
   "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 export const VR_UA =
-  "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+  "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.202605.009.A1) gzip";
 export const TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 export const WEB_REMIX_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
@@ -11,7 +11,7 @@ export const WEB_REMIX_UA =
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Range",
+  "Access-Control-Allow-Headers": "Content-Type, Range, X-YTM-Cookie",
 };
 
 export function jsonResponse(data, status = 200, extraHeaders = {}) {
@@ -54,7 +54,45 @@ export function formatDuration(sec) {
   return `${m}:${r.toString().padStart(2, "0")}`;
 }
 
-export async function ytmPost(endpoint, body) {
+// Parse SAPISID / __Secure-3PAPISID from a raw Cookie header string
+export function extractSapisid(cookieHeader) {
+  if (!cookieHeader || typeof cookieHeader !== "string") return "";
+  const names = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
+  for (const name of names) {
+    const re = new RegExp(`(?:^|;\\s*)${name}=([^;\\s]+)`);
+    const m = cookieHeader.match(re);
+    if (m?.[1]) return m[1].trim();
+  }
+  return "";
+}
+
+async function sha1Hex(input) {
+  const data = new TextEncoder().encode(input);
+  const hashBuf = await crypto.subtle.digest("SHA-1", data);
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function buildYtmAuthHeaders(cookieHeader) {
+  const cleanCookie = (cookieHeader || "").replace(/[\r\n]+/g, " ").trim();
+  if (!cleanCookie) return {};
+  const sapisid = extractSapisid(cleanCookie);
+  if (!sapisid) {
+    throw new Error("Missing SAPISID in cookie — please copy the full Cookie header from music.youtube.com");
+  }
+  const ts = Math.floor(Date.now() / 1000);
+  const origin = "https://music.youtube.com";
+  const digest = await sha1Hex(`${ts} ${sapisid} ${origin}`);
+  return {
+    Cookie: cleanCookie,
+    Authorization: `SAPISIDHASH ${ts}_${digest}`,
+    "X-Origin": origin,
+    "X-Goog-AuthUser": "0",
+  };
+}
+
+export async function ytmPost(endpoint, body, cookieHeader = "") {
   const payload = {
     context: {
       client: {
@@ -66,6 +104,9 @@ export async function ytmPost(endpoint, body) {
     },
     ...body,
   };
+
+  const authHeaders = cookieHeader ? await buildYtmAuthHeaders(cookieHeader) : {};
+
   const resp = await fetch(`https://music.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false`, {
     method: "POST",
     headers: {
@@ -75,6 +116,7 @@ export async function ytmPost(endpoint, body) {
       Referer: "https://music.youtube.com/",
       "X-YouTube-Client-Name": "67",
       "X-YouTube-Client-Version": "1.20250303.01.00",
+      ...authHeaders,
     },
     body: JSON.stringify(payload),
   });
@@ -137,9 +179,10 @@ export function extractTracksFromYtm(root, limit = 30) {
         } else if (r.title) {
           title = (r.title.runs || []).map((x) => x.text).join("").trim();
           const subRuns = r.subtitle?.runs || [];
-          artist = subRuns
-            .map((x) => (x.text || "").trim())
-            .filter((t) => t && t !== "•" && t !== "·" && !/^(Song|Video|Single|Album)$/i.test(t))[0] || "";
+          artist =
+            subRuns
+              .map((x) => (x.text || "").trim())
+              .filter((t) => t && t !== "•" && t !== "·" && !/^(Song|Video|Single|Album)$/i.test(t))[0] || "";
         }
 
         const thumbs =
@@ -169,4 +212,119 @@ export function extractTracksFromYtm(root, limit = 30) {
 
   walk(root);
   return out;
+}
+
+// Extract personalized shelves (Listen again, Quick picks, Forgotten favorites, etc.) from FEmusic_home
+export function extractHomeShelves(root) {
+  const shelves = [];
+
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+
+    const shelf = node.musicCarouselShelfRenderer || node.musicShelfRenderer;
+    if (shelf) {
+      const header =
+        shelf.header?.musicCarouselShelfBasicHeaderRenderer ||
+        shelf.header?.musicShelfRenderer;
+      const title =
+        (header?.title?.runs || shelf.title?.runs || [])
+          .map((r) => r.text)
+          .join("")
+          .trim() || "";
+      const eyebrow =
+        (header?.strapline?.runs || [])
+          .map((r) => r.text)
+          .join("")
+          .trim() || "";
+
+      const tracks = extractTracksFromYtm(shelf.contents || [], 18);
+      if (tracks.length >= 2) {
+        shelves.push({
+          title: title || "Recommended for you",
+          eyebrow,
+          tracks,
+        });
+      }
+      return;
+    }
+
+    for (const k of Object.keys(node)) {
+      walk(node[k]);
+    }
+  }
+
+  walk(root);
+  return shelves.slice(0, 8);
+}
+
+// Extract user's YouTube Music playlists from FEmusic_liked_playlists
+export function extractPlaylistsFromYtm(root) {
+  const seen = new Set();
+  const out = [];
+
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+
+    const r = node.musicTwoRowItemRenderer || node.musicResponsiveListItemRenderer;
+    if (r) {
+      const browseId = r.navigationEndpoint?.browseEndpoint?.browseId || "";
+      const playlistId =
+        r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+          ?.playNavigationEndpoint?.watchPlaylistEndpoint?.playlistId ||
+        (browseId.startsWith("VL") ? browseId.slice(2) : "");
+
+      const key = browseId || playlistId;
+      if (key && (browseId.startsWith("VL") || browseId === "FEmusic_liked_videos" || playlistId) && !seen.has(key)) {
+        let title = "";
+        let subtitle = "";
+        if (r.title?.runs) {
+          title = r.title.runs.map((x) => x.text).join("").trim();
+          subtitle = (r.subtitle?.runs || []).map((x) => x.text).join("").trim();
+        } else if (r.flexColumns) {
+          title =
+            r.flexColumns[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs
+              ?.map((x) => x.text)
+              .join("")
+              .trim() || "";
+          subtitle =
+            r.flexColumns[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs
+              ?.map((x) => x.text)
+              .join("")
+              .trim() || "";
+        }
+
+        const thumbs =
+          r.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
+          r.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
+          [];
+        const rawThumb = thumbs.length ? thumbs[thumbs.length - 1].url : "";
+
+        if (title && !/^New playlist$/i.test(title)) {
+          seen.add(key);
+          out.push({
+            browseId: browseId || `VL${playlistId}`,
+            playlistId: playlistId || browseId.replace(/^VL/, ""),
+            title,
+            subtitle,
+            thumbnail: upgradeThumbUrl(rawThumb),
+          });
+        }
+      }
+    }
+
+    for (const k of Object.keys(node)) {
+      walk(node[k]);
+    }
+  }
+
+  walk(root);
+  return out.slice(0, 60);
 }

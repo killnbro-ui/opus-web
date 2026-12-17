@@ -281,3 +281,11 @@ export async function onRequestGet({ request }) {
     headers: outHeaders,
   });
 }
+
+export async function onRequestHead(context) {
+  const resp = await onRequestGet(context);
+  return new Response(null, {
+    status: resp.status,
+    headers: resp.headers,
+  });
+}

@@ -1,4 +1,4 @@
-// Persistent localStorage state for Opus Web (Likes, Playlists, History, Settings, Queue)
+// Persistent localStorage state for Opus Web (Likes, Playlists, History, Settings, Queue, YTM Auth)
 
 const STORAGE_KEY = "opus_web_state_v1";
 
@@ -21,6 +21,13 @@ function createInitialState() {
     settings: { ...DEFAULT_SETTINGS },
     queue: [],
     queueIndex: -1,
+    ytmAuth: {
+      cookie: "",
+      name: "",
+      handle: "",
+      avatar: "",
+      connectedAt: 0,
+    },
   };
 }
 
@@ -39,6 +46,7 @@ class OpusStore {
         ...createInitialState(),
         ...parsed,
         settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+        ytmAuth: { ...createInitialState().ytmAuth, ...(parsed.ytmAuth || {}) },
       };
     } catch {
       return createInitialState();
@@ -57,6 +65,30 @@ class OpusStore {
   subscribe(fn) {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  isYtmSignedIn() {
+    return Boolean(this.state.ytmAuth?.cookie && this.state.ytmAuth?.name);
+  }
+
+  getYtmCookie() {
+    return this.state.ytmAuth?.cookie || "";
+  }
+
+  setYtmAuth({ cookie, name, handle, avatar }) {
+    this.state.ytmAuth = {
+      cookie: cookie || "",
+      name: name || "YouTube Music",
+      handle: handle || "",
+      avatar: avatar || "",
+      connectedAt: Date.now(),
+    };
+    this.save();
+  }
+
+  clearYtmAuth() {
+    this.state.ytmAuth = { cookie: "", name: "", handle: "", avatar: "", connectedAt: 0 };
+    this.save();
   }
 
   updateSettings(patch) {

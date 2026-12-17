@@ -49,27 +49,36 @@ export class OpusAudioEngine {
   createAudioElement() {
     const el = new Audio();
     el.preload = "auto";
+    el.muted = false;
+    el.volume = 1;
     el.setAttribute("playsinline", "");
     el.setAttribute("webkit-playsinline", "");
-    el.crossOrigin = "anonymous";
     return el;
   }
 
-  unlockForIOS() {
+  unlockForIOS(skipActive = false) {
     if (this.unlocked) return;
     this.unlocked = true;
-    for (const d of [this.deckA, this.deckB]) {
+    // Never mute or overwrite activeDeck when playTrack() is already starting real audio
+    // (that caused a race where activeDeck stayed muted = true with zero sound!)
+    const targets = skipActive ? [this.spareDeck] : [this.spareDeck];
+    for (const d of targets) {
       if (!d.src) {
         d.src = SILENT_WAV;
-        d.muted = true;
+        d.muted = false;
+        d.volume = 0.01;
         const p = d.play();
         if (p && p.then) {
           p.then(() => {
-            d.pause();
+            if (d.src === SILENT_WAV) {
+              d.pause();
+              d.currentTime = 0;
+            }
             d.muted = false;
-            d.currentTime = 0;
+            d.volume = 1;
           }).catch(() => {
             d.muted = false;
+            d.volume = 1;
           });
         }
       }
@@ -104,6 +113,7 @@ export class OpusAudioEngine {
   bindDeckEvents(deck) {
     deck.addEventListener("playing", () => {
       if (deck !== this.activeDeck) return;
+      if (deck.muted) deck.muted = false;
       this.isBuffering = false;
       this.updateMediaSessionState();
       this.emit();
@@ -207,7 +217,7 @@ export class OpusAudioEngine {
   }
 
   async playTrack(track, queue = null, startIndex = 0) {
-    this.unlockForIOS();
+    this.unlockForIOS(true);
     this.cancelCrossfade();
 
     if (Array.isArray(queue) && queue.length) {
@@ -249,10 +259,13 @@ export class OpusAudioEngine {
       this.qualityLabel = "Local Audio";
     }
 
-    // Reuse the SAME unlocked activeDeck so iOS Safari keeps playing even when minimized/locked
+    // Reuse the SAME activeDeck so iOS Safari keeps playing even when minimized/locked
+    this.activeDeck.muted = false;
     this.activeDeck.volume = 1;
     this.activeDeck.src = this.streamUrlFor(activeTrack);
-    this.activeDeck.currentTime = 0;
+    this.activeDeck.load();
+    this.activeDeck.muted = false;
+    this.activeDeck.volume = 1;
     try {
       await this.activeDeck.play();
     } catch {
