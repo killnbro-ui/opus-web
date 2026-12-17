@@ -768,7 +768,7 @@ function renderMain() {
       </div>
 
       <div class="settings-group glass">
-        <h3 class="settings-group-title">Diagnostics · Opus Web v2.2</h3>
+        <h3 class="settings-group-title">Diagnostics · Opus Web v2.3</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button id="diagStreamBtn" class="pill-action glass">Test Audio Stream</button>
           <button id="forceReloadBtn" class="pill-action glass">Clear Cache & Reload</button>

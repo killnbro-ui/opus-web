@@ -545,8 +545,7 @@ async function buildHlsPlaylist(resolved, videoId, origin) {
   if (!segments || !segments.length) return null;
 
   const maxDur = Math.max(1, Math.ceil(Math.max(...segments.map((s) => s.duration))));
-  const initLen = initRange.end - initRange.start + 1;
-  const segUrl = `${origin}/api/stream?id=${encodeURIComponent(videoId)}&prefer=mp4&seg=1`;
+  const baseSegUrl = `${origin}/api/stream?id=${encodeURIComponent(videoId)}&prefer=mp4`;
 
   const lines = [
     "#EXTM3U",
@@ -555,12 +554,12 @@ async function buildHlsPlaylist(resolved, videoId, origin) {
     "#EXT-X-MEDIA-SEQUENCE:0",
     "#EXT-X-PLAYLIST-TYPE:VOD",
     "#EXT-X-INDEPENDENT-SEGMENTS",
-    `#EXT-X-MAP:URI="${segUrl}",BYTERANGE="${initLen}@${initRange.start}"`,
+    `#EXT-X-MAP:URI="${baseSegUrl}&r=${initRange.start}-${initRange.end}"`,
   ];
   for (const seg of segments) {
+    const segEnd = seg.offset + seg.length - 1;
     lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
-    lines.push(`#EXT-X-BYTERANGE:${seg.length}@${seg.offset}`);
-    lines.push(segUrl);
+    lines.push(`${baseSegUrl}&r=${seg.offset}-${segEnd}`);
   }
   lines.push("#EXT-X-ENDLIST");
 
@@ -718,7 +717,7 @@ export async function onRequestGet({ request }) {
   // Native Apple HLS v7 fMP4 VOD playlist for iOS Safari <audio>
   if (mode === "hls") {
     const cache = caches.default;
-    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v6/${videoId}`);
+    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v7/${videoId}`);
     if (!bypassCache) {
       try {
         const cachedHls = await cache.match(hlsCacheKey);
@@ -760,13 +759,14 @@ export async function onRequestGet({ request }) {
     return hlsResp;
   }
 
-  const rangeHeader = request.headers.get("Range");
+  const segRangeParam = (url.searchParams.get("r") || "").trim();
+  const isHlsSeg = /^\d+-\d+$/.test(segRangeParam);
+  const rangeHeader = isHlsSeg ? `bytes=${segRangeParam}` : request.headers.get("Range");
   const CHUNK = 8 * 1024 * 1024;
 
-  // Never rewrite explicit bounded byte ranges (critical for HLS BYTERANGE & iOS AVFoundation);
-  // only cap open-ended `bytes=start-` requests to 8 MB chunks.
+  // Never rewrite explicit bounded byte ranges; only cap open-ended `bytes=start-` requests to 8 MB chunks.
   let upstreamRange = rangeHeader;
-  const m = rangeHeader && rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+  const m = !isHlsSeg && rangeHeader && rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
   if (m && m[2] === "") {
     const start = Number(m[1]);
     upstreamRange = `bytes=${start}-${start + CHUNK - 1}`;
@@ -849,10 +849,10 @@ export async function onRequestGet({ request }) {
   const contentLength = upstream.headers.get("Content-Length");
   const contentRange = upstream.headers.get("Content-Range");
   if (contentLength) outHeaders.set("Content-Length", contentLength);
-  if (contentRange) outHeaders.set("Content-Range", contentRange);
+  if (!isHlsSeg && contentRange) outHeaders.set("Content-Range", contentRange);
 
   return new Response(upstream.body, {
-    status: upstream.status,
+    status: isHlsSeg && upstream.status === 206 ? 200 : upstream.status,
     headers: outHeaders,
   });
 }

@@ -1,4 +1,4 @@
-// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.2
+// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.3
 // - Pure single <audio playsinline> element attached to document.body (zero crossfade, zero audio-session conflicts)
 // - On iOS Safari: uses native Apple HLS v7 fMP4 (.m3u8 via /api/stream?mode=hls) so DASH-fragmented
 //   YouTube itag 140 AAC-LC streams play natively with zero MEDIA_ERR_SRC_NOT_SUPPORTED (code4),
@@ -122,15 +122,15 @@ export class OpusAudioEngine {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
     if (this.usesHlsFor(track)) {
-      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=22`;
+      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=23`;
     }
     const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=22`;
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=23`;
   }
 
   rawAudioUrlFor(track) {
     const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=22`;
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=23`;
   }
 
   setBuffering(on) {
@@ -180,6 +180,8 @@ export class OpusAudioEngine {
   }
 
   checkSilentPlayback() {
+    // iOS AVFoundation HLS does not increment webkitAudioDecodedByteCount (it stays 0 while playing audio!)
+    if (IS_IOS || this.usesHlsFor(this.currentTrack)) return;
     const deck = this.deck;
     const decoded = deck.webkitAudioDecodedByteCount;
     if (typeof decoded !== "number" || this.errorRetrying) return;
@@ -247,8 +249,8 @@ export class OpusAudioEngine {
     const still = () => requestId === this.playRequestId && this.currentTrack?.id === track.id;
     this.setBuffering(false);
 
-    // Step 0 (iOS): If HLS failed on a non-fragmented track, fall back to direct MP4
-    if (IS_IOS && CAN_NATIVE_HLS && !track.isLocal && this.usesHlsFor(track) && this.hlsFallbackTriedId !== track.id) {
+    // Step 0 (iOS): If HLS failed BEFORE starting (e.g. non-fragmented track with no sidx), fall back to direct MP4
+    if (IS_IOS && CAN_NATIVE_HLS && !track.isLocal && !this.hasStartedTrack && this.usesHlsFor(track) && this.hlsFallbackTriedId !== track.id) {
       this.hlsFallbackTriedId = track.id;
       this.directMp4Fallback.add(track.id);
       this.errorRetrying = true;
@@ -670,7 +672,7 @@ export class OpusAudioEngine {
     if (!nextTrack || nextTrack.isLocal || this.prefetchedId === nextTrack.id) return;
     this.prefetchedId = nextTrack.id;
     const url = this.usesHlsFor(nextTrack)
-      ? `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=22`
+      ? `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=23`
       : `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=mp4`;
     fetch(url).catch(() => {});
   }
