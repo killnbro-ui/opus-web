@@ -185,7 +185,7 @@ async function probeStreamUrl(streamUrl, ua) {
   }
 }
 
-async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts, pinItag) {
+async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempts, pinItag) {
   try {
     const ctx = { client: spec.buildClient() };
     if (spec.thirdPartyEmbed) ctx.thirdParty = { embedUrl: "https://www.youtube.com/" };
@@ -220,13 +220,23 @@ async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts
 
     let best = null;
     let bestScore = -1;
-    for (const f of data?.streamingData?.adaptiveFormats || []) {
-      if (!f.url) continue;
-      const sc = scoreFormat(f, preferMp4, pinItag);
-      if (sc > bestScore) { bestScore = sc; best = f; }
+    if (preferMode === "prog") {
+      // Non-fragmented progressive MP4 (itag 18: mp42 + stereo AAC-LC mp4a.40.2).
+      // Works 100% natively in iOS Safari <audio> even when DASH-fragmented itag 140 throws code4.
+      const progFormats = (data?.streamingData?.formats || []).filter(
+        (f) => f.url && String(f.mimeType || "").toLowerCase().includes("mp4")
+      );
+      best = progFormats.find((f) => Number(f.itag) === 18) || progFormats[0] || null;
+    } else {
+      const preferMp4 = preferMode !== "webm";
+      for (const f of data?.streamingData?.adaptiveFormats || []) {
+        if (!f.url) continue;
+        const sc = scoreFormat(f, preferMp4, pinItag);
+        if (sc > bestScore) { bestScore = sc; best = f; }
+      }
     }
     if (!best?.url) {
-      attempts.push(`${spec.tag}: no_${preferMp4 ? "aac_" : ""}audio`);
+      attempts.push(`${spec.tag}: no_${preferMode}_audio`);
       return null;
     }
 
@@ -236,10 +246,10 @@ async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts
       return null;
     }
 
-    const cleanMime = (best.mimeType || "audio/mp4").split(";")[0].trim();
+    const cleanMime = (best.mimeType || (preferMode === "prog" ? "video/mp4" : "audio/mp4")).split(";")[0].trim();
     const codec = extractCodec(best.mimeType) || "mp4a.40.2";
     const kbps = Math.round((best.averageBitrate || best.bitrate || 128000) / 1000);
-    const labelCodec = codec.startsWith("mp4a") ? "AAC" : cleanMime.includes("webm") ? "Opus" : "Audio";
+    const labelCodec = preferMode === "prog" ? "AAC · Progressive" : codec.startsWith("mp4a") ? `AAC · ${Math.min(kbps, 320)} kbps` : `Opus · ${Math.min(kbps, 320)} kbps`;
     attempts.push(`${spec.tag}: ok_${probe.status}(itag${best.itag || 0}/${codec})`);
     return {
       url: best.url,
@@ -248,7 +258,7 @@ async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts
       itag: Number(best.itag) || 0,
       ua: spec.ua,
       source: spec.tag,
-      qualityLabel: `${labelCodec} · ${Math.min(kbps, 320)} kbps`,
+      qualityLabel: labelCodec,
       durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
     };
   } catch (e) {
@@ -257,7 +267,7 @@ async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts
   }
 }
 
-async function resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinItag) {
+async function resolveWithInnerTube(videoId, preferMode, cookie, attempts, pinItag) {
   let authHeaders = {};
   if (cookie) {
     try { authHeaders = await buildYtmAuthHeaders(cookie); } catch {}
@@ -265,12 +275,12 @@ async function resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinIta
   return raceFirst(
     CLIENTS.map(async (spec, i) => {
       if (i > 0) await sleep(i * 300);
-      return resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts, pinItag);
+      return resolveWithClient(spec, videoId, preferMode, authHeaders, attempts, pinItag);
     })
   );
 }
 
-async function tryPiped(base, videoId, preferMp4, attempts) {
+async function tryPiped(base, videoId, preferMode, attempts) {
   const host = new URL(base).host;
   try {
     const ctrl = new AbortController();
@@ -284,11 +294,18 @@ async function tryPiped(base, videoId, preferMp4, attempts) {
     } finally { clearTimeout(timer); }
     if (!resp.ok) { attempts.push(`piped(${host}): http_${resp.status}`); return null; }
     const data = await resp.json();
-    let streams = (data.audioStreams || []).filter((s) => s.url);
-    if (preferMp4) {
-      streams = streams.filter((s) =>
-        isSafariCompatibleAac(s.mimeType, s.itag, 2, s.codec)
+    let streams = [];
+    if (preferMode === "prog") {
+      streams = (data.videoStreams || []).filter(
+        (s) => s.url && !s.videoOnly && String(s.mimeType || "").toLowerCase().includes("mp4")
       );
+    } else {
+      streams = (data.audioStreams || []).filter((s) => s.url);
+      if (preferMode !== "webm") {
+        streams = streams.filter((s) =>
+          isSafariCompatibleAac(s.mimeType, s.itag, 2, s.codec)
+        );
+      }
     }
     if (!streams.length) { attempts.push(`piped(${host}): no_aac`); return null; }
     streams.sort((a, b) => {
@@ -320,7 +337,7 @@ async function tryPiped(base, videoId, preferMp4, attempts) {
   }
 }
 
-async function tryInvidious(base, videoId, preferMp4, attempts) {
+async function tryInvidious(base, videoId, preferMode, attempts) {
   const host = new URL(base).host;
   try {
     const ctrl = new AbortController();
@@ -334,13 +351,20 @@ async function tryInvidious(base, videoId, preferMp4, attempts) {
     } finally { clearTimeout(timer); }
     if (!resp.ok) { attempts.push(`inv(${host}): http_${resp.status}`); return null; }
     const data = await resp.json();
-    let fmts = (data.adaptiveFormats || []).filter(
-      (f) => f.url && String(f.type || "").startsWith("audio/")
-    );
-    if (preferMp4) {
-      fmts = fmts.filter((f) =>
-        isSafariCompatibleAac(f.type, f.itag, f.audioChannels || 2)
+    let fmts = [];
+    if (preferMode === "prog") {
+      fmts = (data.formatStreams || []).filter(
+        (f) => f.url && String(f.type || "").toLowerCase().includes("mp4")
       );
+    } else {
+      fmts = (data.adaptiveFormats || []).filter(
+        (f) => f.url && String(f.type || "").startsWith("audio/")
+      );
+      if (preferMode !== "webm") {
+        fmts = fmts.filter((f) =>
+          isSafariCompatibleAac(f.type, f.itag, f.audioChannels || 2)
+        );
+      }
     }
     if (!fmts.length) { attempts.push(`inv(${host}): no_aac`); return null; }
     fmts.sort((a, b) => {
@@ -380,31 +404,31 @@ async function tryInvidious(base, videoId, preferMp4, attempts) {
   }
 }
 
-function resolveWithFallbacks(videoId, preferMp4, attempts) {
+function resolveWithFallbacks(videoId, preferMode, attempts) {
   return raceFirst([
-    ...PIPED_INSTANCES.map((b) => tryPiped(b, videoId, preferMp4, attempts)),
-    ...INVIDIOUS_INSTANCES.map((b) => tryInvidious(b, videoId, preferMp4, attempts)),
+    ...PIPED_INSTANCES.map((b) => tryPiped(b, videoId, preferMode, attempts)),
+    ...INVIDIOUS_INSTANCES.map((b) => tryInvidious(b, videoId, preferMode, attempts)),
   ]);
 }
 
 const INFLIGHT = new Map();
 const STREAM_CACHE_SECONDS = 1500;
 
-async function resolveAudioStream(videoId, preferMp4, requestUrl, cookie = "", bypassCache = false) {
-  const key = `${videoId}|${preferMp4 ? 1 : 0}|${bypassCache ? 1 : 0}`;
+async function resolveAudioStream(videoId, preferMode, requestUrl, cookie = "", bypassCache = false) {
+  const key = `${videoId}|${preferMode}|${bypassCache ? 1 : 0}`;
   const existing = INFLIGHT.get(key);
   if (existing) return existing;
-  const job = doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache).finally(() => {
+  const job = doResolve(videoId, preferMode, requestUrl, cookie, bypassCache).finally(() => {
     INFLIGHT.delete(key);
   });
   INFLIGHT.set(key, job);
   return job;
 }
 
-async function doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache) {
+async function doResolve(videoId, preferMode, requestUrl, cookie, bypassCache) {
   const cache = caches.default;
   const cacheKey = new Request(
-    `${new URL(requestUrl).origin}/__opus_stream_v4/${videoId}?mp4=${preferMp4 ? "1" : "0"}`
+    `${new URL(requestUrl).origin}/__opus_stream_v5/${videoId}?prefer=${preferMode}`
   );
   let pinItag = 0;
   try {
@@ -417,8 +441,8 @@ async function doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache) {
   } catch {}
 
   const attempts = [];
-  let resolved = await resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinItag);
-  if (!resolved) resolved = await resolveWithFallbacks(videoId, preferMp4, attempts);
+  let resolved = await resolveWithInnerTube(videoId, preferMode, cookie, attempts, pinItag);
+  if (!resolved) resolved = await resolveWithFallbacks(videoId, preferMode, attempts);
   if (resolved) {
     try {
       await cache.put(
@@ -442,14 +466,14 @@ export async function onRequestOptions() {
 export async function onRequestPost({ request }) {
   const body = await request.json().catch(() => ({}));
   const videoId = (body.id || "").trim();
-  const preferMp4 = body.prefer !== "webm";
+  const preferMode = body.prefer === "prog" ? "prog" : body.prefer === "webm" ? "webm" : "mp4";
   const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return jsonResponse({ error: "Invalid video id" }, 400);
   }
   const { resolved, attempts } = await resolveAudioStream(
     videoId,
-    preferMp4,
+    preferMode,
     request.url,
     cookie,
     Boolean(body.refresh)
@@ -479,7 +503,8 @@ export async function onRequestGet({ request }) {
   const url = new URL(request.url);
   const videoId = (url.searchParams.get("id") || "").trim();
   const mode = url.searchParams.get("mode") || "audio";
-  const preferMp4 = url.searchParams.get("prefer") !== "webm";
+  const pRaw = url.searchParams.get("prefer");
+  const preferMode = pRaw === "prog" ? "prog" : pRaw === "webm" ? "webm" : "mp4";
   const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
 
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
@@ -488,7 +513,7 @@ export async function onRequestGet({ request }) {
 
   const { resolved, attempts } = await resolveAudioStream(
     videoId,
-    preferMp4,
+    preferMode,
     request.url,
     cookie,
     mode === "debug"
@@ -578,7 +603,7 @@ export async function onRequestGet({ request }) {
       if (u) { note(u); try { await u.body?.cancel(); } catch {} }
     }
     if (upstream || attempt === 1) break;
-    const freshRes = await resolveAudioStream(videoId, preferMp4, request.url, cookie, true);
+    const freshRes = await resolveAudioStream(videoId, preferMode, request.url, cookie, true);
     if (!freshRes.resolved) {
       return jsonResponse(
         {

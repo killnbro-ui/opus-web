@@ -1,0 +1,1921 @@
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
+// api/_innertube.js
+var IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+var VR_UA = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+var TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+var WEB_REMIX_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
+var CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Range, X-YTM-Cookie"
+};
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...extraHeaders
+    }
+  });
+}
+__name(jsonResponse, "jsonResponse");
+function upgradeThumbUrl(raw, videoId = "") {
+  if (!raw && videoId) {
+    return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  }
+  if (!raw) return "";
+  let url = raw.startsWith("//") ? `https:${raw}` : raw;
+  if (url.includes("lh3.googleusercontent.com") || url.includes("yt3.ggpht.com")) {
+    url = url.replace(/=w\d+-h\d+[^&]*/i, "=w544-h544-l90-rj");
+  }
+  return url;
+}
+__name(upgradeThumbUrl, "upgradeThumbUrl");
+function parseDurationToSec(str) {
+  if (!str || typeof str !== "string") return 0;
+  const parts = str.trim().split(":").map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => Number.isNaN(n) || n < 0)) return 0;
+  return parts.reduce((acc, v) => acc * 60 + v, 0);
+}
+__name(parseDurationToSec, "parseDurationToSec");
+function extractSapisid(cookieHeader) {
+  if (!cookieHeader || typeof cookieHeader !== "string") return "";
+  const names = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"];
+  for (const name of names) {
+    const re = new RegExp(`(?:^|;\\s*)${name}=([^;\\s]+)`);
+    const m = cookieHeader.match(re);
+    if (m?.[1]) return m[1].trim();
+  }
+  return "";
+}
+__name(extractSapisid, "extractSapisid");
+async function sha1Hex(input) {
+  const data = new TextEncoder().encode(input);
+  const hashBuf = await crypto.subtle.digest("SHA-1", data);
+  return Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+__name(sha1Hex, "sha1Hex");
+async function buildYtmAuthHeaders(cookieHeader) {
+  const cleanCookie = (cookieHeader || "").replace(/[\r\n]+/g, " ").trim();
+  if (!cleanCookie) return {};
+  const sapisid = extractSapisid(cleanCookie);
+  if (!sapisid) {
+    throw new Error("Missing SAPISID in cookie \u2014 please copy the full Cookie header from music.youtube.com");
+  }
+  const ts = Math.floor(Date.now() / 1e3);
+  const origin = "https://music.youtube.com";
+  const digest = await sha1Hex(`${ts} ${sapisid} ${origin}`);
+  return {
+    Cookie: cleanCookie,
+    Authorization: `SAPISIDHASH ${ts}_${digest}`,
+    "X-Origin": origin,
+    "X-Goog-AuthUser": "0"
+  };
+}
+__name(buildYtmAuthHeaders, "buildYtmAuthHeaders");
+async function ytmPost(endpoint, body, cookieHeader = "") {
+  const payload = {
+    context: {
+      client: {
+        clientName: "WEB_REMIX",
+        clientVersion: "1.20250303.01.00",
+        hl: "en",
+        gl: "US"
+      }
+    },
+    ...body
+  };
+  const authHeaders = cookieHeader ? await buildYtmAuthHeaders(cookieHeader) : {};
+  const resp = await fetch(`https://music.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": WEB_REMIX_UA,
+      Origin: "https://music.youtube.com",
+      Referer: "https://music.youtube.com/",
+      "X-YouTube-Client-Name": "67",
+      "X-YouTube-Client-Version": "1.20250303.01.00",
+      ...authHeaders
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!resp.ok) throw new Error(`YTM ${endpoint} HTTP ${resp.status}`);
+  return resp.json();
+}
+__name(ytmPost, "ytmPost");
+function extractTracksFromYtm(root, limit = 30) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  function walk(node) {
+    if (!node || typeof node !== "object" || out.length >= limit) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const r = node.musicResponsiveListItemRenderer || node.musicTwoRowItemRenderer;
+    if (r) {
+      const vid = r.playlistItemData?.videoId || r.navigationEndpoint?.watchEndpoint?.videoId || r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
+      if (vid && !seen.has(vid)) {
+        let title = "";
+        let artist = "";
+        let durationStr = "";
+        if (r.flexColumns) {
+          const cols = r.flexColumns.map(
+            (c) => c.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.map((x) => x.text).join("") || ""
+          );
+          title = (cols[0] || "").trim();
+          const metaRuns = r.flexColumns[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+          const cleanParts = metaRuns.map((x) => (x.text || "").trim()).filter((t) => t && t !== "\u2022" && t !== "\xB7" && !/^(Song|Video|Episode)$/i.test(t));
+          for (const part of cleanParts) {
+            if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(part)) {
+              durationStr = part;
+            } else if (!artist && !/plays|views/i.test(part)) {
+              artist = part;
+            }
+          }
+          if (!durationStr && r.fixedColumns?.[0]) {
+            durationStr = r.fixedColumns[0].musicResponsiveListItemFixedColumnRenderer?.text?.runs?.map((x) => x.text).join("").trim() || "";
+          }
+        } else if (r.title) {
+          title = (r.title.runs || []).map((x) => x.text).join("").trim();
+          const subRuns = r.subtitle?.runs || [];
+          artist = subRuns.map((x) => (x.text || "").trim()).filter((t) => t && t !== "\u2022" && t !== "\xB7" && !/^(Song|Video|Single|Album)$/i.test(t))[0] || "";
+        }
+        const thumbs = r.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || r.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+        const rawThumb = thumbs.length ? thumbs[thumbs.length - 1].url : "";
+        if (title) {
+          seen.add(vid);
+          out.push({
+            id: vid,
+            title,
+            channel: artist || "Unknown Artist",
+            durationStr: durationStr || "",
+            durationSec: parseDurationToSec(durationStr),
+            thumbnail: upgradeThumbUrl(rawThumb, vid)
+          });
+        }
+      }
+    }
+    for (const k of Object.keys(node)) {
+      walk(node[k]);
+    }
+  }
+  __name(walk, "walk");
+  walk(root);
+  return out;
+}
+__name(extractTracksFromYtm, "extractTracksFromYtm");
+function extractHomeShelves(root) {
+  const shelves = [];
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const shelf = node.musicCarouselShelfRenderer || node.musicShelfRenderer;
+    if (shelf) {
+      const header = shelf.header?.musicCarouselShelfBasicHeaderRenderer || shelf.header?.musicShelfRenderer;
+      const title = (header?.title?.runs || shelf.title?.runs || []).map((r) => r.text).join("").trim() || "";
+      const eyebrow = (header?.strapline?.runs || []).map((r) => r.text).join("").trim() || "";
+      const tracks = extractTracksFromYtm(shelf.contents || [], 18);
+      if (tracks.length >= 2) {
+        shelves.push({
+          title: title || "Recommended for you",
+          eyebrow,
+          tracks
+        });
+      }
+      return;
+    }
+    for (const k of Object.keys(node)) {
+      walk(node[k]);
+    }
+  }
+  __name(walk, "walk");
+  walk(root);
+  return shelves.slice(0, 8);
+}
+__name(extractHomeShelves, "extractHomeShelves");
+function extractPlaylistsFromYtm(root) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const r = node.musicTwoRowItemRenderer || node.musicResponsiveListItemRenderer;
+    if (r) {
+      const browseId = r.navigationEndpoint?.browseEndpoint?.browseId || "";
+      const playlistId = r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchPlaylistEndpoint?.playlistId || (browseId.startsWith("VL") ? browseId.slice(2) : "");
+      const key = browseId || playlistId;
+      if (key && (browseId.startsWith("VL") || browseId === "FEmusic_liked_videos" || playlistId) && !seen.has(key)) {
+        let title = "";
+        let subtitle = "";
+        if (r.title?.runs) {
+          title = r.title.runs.map((x) => x.text).join("").trim();
+          subtitle = (r.subtitle?.runs || []).map((x) => x.text).join("").trim();
+        } else if (r.flexColumns) {
+          title = r.flexColumns[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.map((x) => x.text).join("").trim() || "";
+          subtitle = r.flexColumns[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.map((x) => x.text).join("").trim() || "";
+        }
+        const thumbs = r.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails || r.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+        const rawThumb = thumbs.length ? thumbs[thumbs.length - 1].url : "";
+        if (title && !/^New playlist$/i.test(title)) {
+          seen.add(key);
+          out.push({
+            browseId: browseId || `VL${playlistId}`,
+            playlistId: playlistId || browseId.replace(/^VL/, ""),
+            title,
+            subtitle,
+            thumbnail: upgradeThumbUrl(rawThumb)
+          });
+        }
+      }
+    }
+    for (const k of Object.keys(node)) {
+      walk(node[k]);
+    }
+  }
+  __name(walk, "walk");
+  walk(root);
+  return out.slice(0, 60);
+}
+__name(extractPlaylistsFromYtm, "extractPlaylistsFromYtm");
+
+// api/account.js
+async function onRequestOptions() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions, "onRequestOptions");
+function extractAccountInfo(root) {
+  let name = "";
+  let handle = "";
+  let avatar = "";
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const hdr = node.activeAccountHeaderRenderer;
+    if (hdr) {
+      name = (hdr.accountName?.runs || []).map((r) => r.text).join("").trim() || hdr.accountName?.simpleText || "";
+      handle = (hdr.channelHandle?.runs || []).map((r) => r.text).join("").trim() || hdr.channelHandle?.simpleText || (hdr.email?.runs || []).map((r) => r.text).join("").trim() || hdr.email?.simpleText || "";
+      const thumbs = hdr.accountPhoto?.thumbnails || [];
+      if (thumbs.length) avatar = upgradeThumbUrl(thumbs[thumbs.length - 1].url);
+      return;
+    }
+    for (const k of Object.keys(node)) walk(node[k]);
+  }
+  __name(walk, "walk");
+  walk(root);
+  return { name, handle, avatar };
+}
+__name(extractAccountInfo, "extractAccountInfo");
+async function onRequestPost({ request }) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const cookie = (request.headers.get("X-YTM-Cookie") || body.cookie || "").trim();
+    if (!cookie) {
+      return jsonResponse({ ok: false, error: "Cookie is required" }, 400, {
+        "Cache-Control": "private, no-store"
+      });
+    }
+    const data = await ytmPost("account/account_menu", {}, cookie);
+    const info = extractAccountInfo(data);
+    if (!info.name) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Could not verify YouTube Music session. Make sure you are signed in to music.youtube.com and copied the full Cookie header."
+        },
+        401,
+        { "Cache-Control": "private, no-store" }
+      );
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        signedIn: true,
+        name: info.name,
+        handle: info.handle,
+        avatar: info.avatar
+      },
+      200,
+      { "Cache-Control": "private, no-store" }
+    );
+  } catch (err) {
+    return jsonResponse(
+      { ok: false, error: err.message || "Authentication failed" },
+      401,
+      { "Cache-Control": "private, no-store" }
+    );
+  }
+}
+__name(onRequestPost, "onRequestPost");
+
+// api/home.js
+var MOOD_QUERIES = {
+  all: "top hits official audio",
+  chill: "chill indie late night hits official audio",
+  romance: "romantic love songs official audio",
+  focus: "lofi chill beats focus official audio",
+  workout: "high energy workout hip hop hits official audio",
+  bollywood: "latest bollywood hindi hits official audio",
+  pop: "trending pop hits official audio",
+  rock: "classic rock hits official audio"
+};
+async function onRequestOptions2() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions2, "onRequestOptions");
+async function handleHome(mood, cookie) {
+  if (cookie && mood === "all") {
+    try {
+      const data = await ytmPost("browse", { browseId: "FEmusic_home" }, cookie);
+      const shelves = extractHomeShelves(data);
+      if (shelves.length > 0) {
+        const quickPicks = shelves[0]?.tracks || [];
+        const mixes = shelves[1]?.tracks || [];
+        return jsonResponse(
+          {
+            mood,
+            personalized: true,
+            shelves,
+            quickPicks,
+            mixes
+          },
+          200,
+          { "Cache-Control": "private, no-store" }
+        );
+      }
+    } catch (err) {
+      return jsonResponse(
+        {
+          mood,
+          personalized: false,
+          authError: err.message,
+          shelves: [],
+          quickPicks: [],
+          mixes: []
+        },
+        401,
+        { "Cache-Control": "private, no-store" }
+      );
+    }
+  }
+  const query = MOOD_QUERIES[mood] || MOOD_QUERIES.all;
+  try {
+    let tracks = [];
+    try {
+      const data = await ytmPost(
+        "search",
+        {
+          query,
+          params: "EgWKAQIIAWoKEAkQBRAKEAMQBA=="
+        },
+        cookie
+      );
+      tracks = extractTracksFromYtm(data, 24);
+    } catch {
+      const broad = await ytmPost("search", { query }, cookie);
+      tracks = extractTracksFromYtm(broad, 24);
+    }
+    return jsonResponse(
+      {
+        mood,
+        personalized: Boolean(cookie),
+        shelves: [],
+        quickPicks: tracks.slice(0, 12),
+        mixes: tracks.slice(12, 24)
+      },
+      200,
+      { "Cache-Control": cookie ? "private, no-store" : "public, max-age=600" }
+    );
+  } catch (err) {
+    return jsonResponse({ mood, quickPicks: [], mixes: [], error: err.message }, 502);
+  }
+}
+__name(handleHome, "handleHome");
+async function onRequestGet({ request }) {
+  const url = new URL(request.url);
+  const mood = (url.searchParams.get("mood") || "all").toLowerCase();
+  const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  return handleHome(mood, cookie);
+}
+__name(onRequestGet, "onRequestGet");
+async function onRequestPost2({ request }) {
+  const body = await request.json().catch(() => ({}));
+  const mood = (body.mood || "all").toLowerCase();
+  const cookie = (request.headers.get("X-YTM-Cookie") || body.cookie || "").trim();
+  return handleHome(mood, cookie);
+}
+__name(onRequestPost2, "onRequestPost");
+
+// api/library.js
+async function onRequestOptions3() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions3, "onRequestOptions");
+async function onRequestPost3({ request }) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const type = (body.type || "playlists").toLowerCase();
+    const cookie = (request.headers.get("X-YTM-Cookie") || body.cookie || "").trim();
+    if (type === "playlists") {
+      if (!cookie) {
+        return jsonResponse({ playlists: [], error: "Not signed in" }, 401, {
+          "Cache-Control": "private, no-store"
+        });
+      }
+      const data = await ytmPost("browse", { browseId: "FEmusic_liked_playlists" }, cookie);
+      const playlists = extractPlaylistsFromYtm(data);
+      return jsonResponse({ playlists }, 200, { "Cache-Control": "private, no-store" });
+    }
+    if (type === "liked") {
+      if (!cookie) {
+        return jsonResponse({ tracks: [], error: "Not signed in" }, 401, {
+          "Cache-Control": "private, no-store"
+        });
+      }
+      const data = await ytmPost("browse", { browseId: "FEmusic_liked_videos" }, cookie);
+      const tracks = extractTracksFromYtm(data, 100);
+      return jsonResponse({ tracks }, 200, { "Cache-Control": "private, no-store" });
+    }
+    if (type === "history") {
+      if (!cookie) {
+        return jsonResponse({ tracks: [], error: "Not signed in" }, 401, {
+          "Cache-Control": "private, no-store"
+        });
+      }
+      const data = await ytmPost("browse", { browseId: "FEmusic_history" }, cookie);
+      const tracks = extractTracksFromYtm(data, 80);
+      return jsonResponse({ tracks }, 200, { "Cache-Control": "private, no-store" });
+    }
+    if (type === "playlist") {
+      let browseId = (body.browseId || "").trim();
+      if (!browseId) {
+        return jsonResponse({ tracks: [], error: "Missing browseId" }, 400);
+      }
+      if (!browseId.startsWith("VL") && !browseId.startsWith("FE") && !browseId.startsWith("MPRE")) {
+        browseId = `VL${browseId}`;
+      }
+      const data = await ytmPost("browse", { browseId }, cookie);
+      const tracks = extractTracksFromYtm(data, 120);
+      return jsonResponse({ tracks }, 200, {
+        "Cache-Control": cookie ? "private, no-store" : "public, max-age=300"
+      });
+    }
+    return jsonResponse({ error: "Unsupported library type" }, 400);
+  } catch (err) {
+    return jsonResponse({ error: err.message || "Library fetch failed" }, 502, {
+      "Cache-Control": "private, no-store"
+    });
+  }
+}
+__name(onRequestPost3, "onRequestPost");
+
+// api/lyrics.js
+var NOISE_RE = /\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?|visualizer|mv)|lyric(?:s)?(?:\s*video)?|audio|hd|4k|hq|full\s*song|explicit|clean|remastered[^)\]]*|feat\.?[^)\]]*|ft\.?[^)\]]*|slowed[^)\]]*|reverb[^)\]]*)[\)\]]/gi;
+var LRC_RE = /\[(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?\]/g;
+var OFFSET_RE = /\[offset:\s*([+-]?\d+)\s*\]/i;
+function cleanMeta(rawTitle, rawArtist) {
+  let artist = (rawArtist || "").replace(/\s*-\s*Topic/gi, "").replace(/VEVO/gi, "").replace(/Official/gi, "").split(",")[0].split("&")[0].split(/ feat\.| ft\./i)[0].trim();
+  let title = (rawTitle || "").replace(NOISE_RE, "").split(" | ")[0].split(" // ")[0].trim();
+  const dash = title.indexOf(" - ");
+  if (dash > 0) {
+    const left = title.slice(0, dash).trim();
+    const right = title.slice(dash + 3).trim();
+    if (left && right) {
+      if (!artist || artist.length > 28 || left.toLowerCase().includes(artist.toLowerCase())) {
+        artist = left;
+      }
+      title = right;
+    }
+  }
+  return { title, artist };
+}
+__name(cleanMeta, "cleanMeta");
+function parseLrc(raw) {
+  const out = [];
+  let offsetMs = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const om = line.match(OFFSET_RE);
+    if (om) offsetMs = Number.parseInt(om[1], 10) || 0;
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const matches = [...line.matchAll(LRC_RE)];
+    if (!matches.length) continue;
+    const text = line.replace(LRC_RE, "").trim();
+    if (!text) continue;
+    for (const m of matches) {
+      const mins = Number.parseInt(m[1], 10) || 0;
+      const secs = Number.parseInt(m[2], 10) || 0;
+      const frac = m[3] || "";
+      const ms = frac.length === 1 ? Number.parseInt(frac, 10) * 100 : frac.length === 2 ? Number.parseInt(frac, 10) * 10 : frac.length === 3 ? Number.parseInt(frac, 10) : 0;
+      const timeMs = Math.max(0, mins * 6e4 + secs * 1e3 + ms - offsetMs);
+      out.push({ timeMs, text });
+    }
+  }
+  out.sort((a, b) => a.timeMs - b.timeMs);
+  return out;
+}
+__name(parseLrc, "parseLrc");
+async function onRequestOptions4() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions4, "onRequestOptions");
+var UA = { "User-Agent": "OpusWeb/1.0 (https://github.com/killnbro-ui/Opus)" };
+async function lrclib(path, params, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const resp = await fetch(`https://lrclib.net/api/${path}?${params.toString()}`, {
+      headers: UA,
+      signal: ctrl.signal
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+__name(lrclib, "lrclib");
+function pickBest(items, durationSec) {
+  let best = null;
+  let bestScore = -1e9;
+  for (const it of items) {
+    let score = 0;
+    if (it.syncedLyrics) score += 1e3;
+    else if (it.plainLyrics) score += 200;
+    else continue;
+    if (durationSec > 10 && it.duration > 10) score -= Math.abs(it.duration - durationSec) * 15;
+    if (score > bestScore) {
+      bestScore = score;
+      best = it;
+    }
+  }
+  return best;
+}
+__name(pickBest, "pickBest");
+function toPayload(best, durationSec) {
+  if (!best) return { synced: false, lines: [] };
+  if (best.syncedLyrics) return { synced: true, lines: parseLrc(best.syncedLyrics) };
+  const plainLines = (best.plainLyrics || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const step = durationSec > 15 ? Math.floor(durationSec * 1e3 / Math.max(plainLines.length, 1)) : 3500;
+  return { synced: false, lines: plainLines.map((text, idx) => ({ timeMs: idx * step, text })) };
+}
+__name(toPayload, "toPayload");
+async function onRequestGet2({ request }) {
+  const url = new URL(request.url);
+  const rawTitle = url.searchParams.get("title") || "";
+  const rawArtist = url.searchParams.get("artist") || "";
+  const durationSec = Number.parseInt(url.searchParams.get("duration") || "0", 10) || 0;
+  if (!rawTitle.trim()) return jsonResponse({ synced: false, lines: [] });
+  const { title, artist } = cleanMeta(rawTitle, rawArtist);
+  const cache = caches.default;
+  const cacheKey = new Request(
+    `${url.origin}/__opus_lyrics_v2?t=${encodeURIComponent(title.toLowerCase())}&a=${encodeURIComponent(artist.toLowerCase())}&d=${Math.round(durationSec / 5)}`
+  );
+  try {
+    const hit = await cache.match(cacheKey);
+    if (hit) return new Response(hit.body, { status: 200, headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8", "X-Opus-Cache": "hit" } });
+  } catch {
+  }
+  const save = /* @__PURE__ */ __name(async (payload2, ttl) => {
+    try {
+      await cache.put(
+        cacheKey,
+        new Response(JSON.stringify(payload2), {
+          headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}` }
+        })
+      );
+    } catch {
+    }
+  }, "save");
+  let payload = null;
+  if (artist && durationSec > 10) {
+    const p = new URLSearchParams({ track_name: title, artist_name: artist, duration: String(durationSec) });
+    const exact = await lrclib("get", p, 3500);
+    if (exact && (exact.syncedLyrics || exact.plainLyrics)) payload = toPayload(exact, durationSec);
+  }
+  if (!payload) {
+    const structured = new URLSearchParams({ track_name: title });
+    if (artist) structured.set("artist_name", artist);
+    const jobs = [lrclib("search", structured, 5e3)];
+    if (artist) jobs.push(lrclib("search", new URLSearchParams({ q: `${artist} ${title}` }), 5e3));
+    const results = (await Promise.all(jobs)).flatMap((r) => Array.isArray(r) ? r : []);
+    const best = pickBest(results, durationSec);
+    if (best) payload = toPayload(best, durationSec);
+    else if (results.length === 0 && jobs.length) {
+      return jsonResponse({ synced: false, lines: [] }, 200, { "Cache-Control": "no-store" });
+    }
+  }
+  payload = payload || { synced: false, lines: [] };
+  await save(payload, payload.lines.length ? 604800 : 3600);
+  return jsonResponse(payload, 200, { "Cache-Control": "public, max-age=3600" });
+}
+__name(onRequestGet2, "onRequestGet");
+
+// api/next.js
+async function onRequestOptions5() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions5, "onRequestOptions");
+async function onRequestGet3({ request }) {
+  const url = new URL(request.url);
+  const videoId = (url.searchParams.get("id") || "").trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return jsonResponse({ tracks: [] }, 400);
+  }
+  try {
+    let walk = function(node) {
+      if (!node || typeof node !== "object" || tracks.length >= 20) return;
+      if (Array.isArray(node)) {
+        for (const x of node) walk(x);
+        return;
+      }
+      const r = node.playlistPanelVideoRenderer;
+      if (r?.videoId && !seen.has(r.videoId)) {
+        seen.add(r.videoId);
+        const title = (r.title?.runs || []).map((x) => x.text).join("").trim();
+        const artist = (r.longBylineText?.runs || r.shortBylineText?.runs || []).map((x) => (x.text || "").trim()).filter((t) => t && t !== "\u2022" && t !== "\xB7")[0] || "Unknown Artist";
+        const durStr = (r.lengthText?.runs || []).map((x) => x.text).join("").trim();
+        const thumbs = r.thumbnail?.thumbnails || [];
+        const rawThumb = thumbs.length ? thumbs[thumbs.length - 1].url : "";
+        if (title) {
+          tracks.push({
+            id: r.videoId,
+            title,
+            channel: artist,
+            durationStr: durStr,
+            durationSec: parseDurationToSec(durStr),
+            thumbnail: upgradeThumbUrl(rawThumb, r.videoId)
+          });
+        }
+      }
+      for (const k of Object.keys(node)) walk(node[k]);
+    };
+    __name(walk, "walk");
+    const data = await ytmPost("next", {
+      videoId,
+      playlistId: `RDAMVM${videoId}`,
+      isAudioOnly: true
+    });
+    const tracks = [];
+    const seen = /* @__PURE__ */ new Set([videoId]);
+    walk(data);
+    return jsonResponse({ tracks }, 200, { "Cache-Control": "public, max-age=600" });
+  } catch (err) {
+    return jsonResponse({ tracks: [], error: err.message }, 502);
+  }
+}
+__name(onRequestGet3, "onRequestGet");
+
+// api/search.js
+var PIPED_INSTANCES = [
+  "https://pipedapi.kavin.rocks",
+  "https://api.piped.private.coffee",
+  "https://pipedapi.darkness.services"
+];
+async function onRequestOptions6() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions6, "onRequestOptions");
+async function searchPipedFallback(q) {
+  for (const base of PIPED_INSTANCES) {
+    try {
+      const resp = await fetch(
+        `${base}/search?q=${encodeURIComponent(q)}&filter=music_songs`,
+        { headers: { Accept: "application/json" } }
+      );
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const items = data.items || [];
+      const tracks = [];
+      for (const it of items) {
+        const m = String(it.url || "").match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+        const vid = m?.[1];
+        if (!vid || !it.title) continue;
+        const durSec = Number(it.duration) || 0;
+        const mins = Math.floor(durSec / 60);
+        const secs = durSec % 60;
+        tracks.push({
+          id: vid,
+          title: it.title,
+          channel: it.uploaderName || "Unknown Artist",
+          durationStr: durSec > 0 ? `${mins}:${String(secs).padStart(2, "0")}` : "",
+          durationSec: durSec,
+          thumbnail: it.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`
+        });
+      }
+      if (tracks.length) return tracks.slice(0, 24);
+    } catch {
+    }
+  }
+  return [];
+}
+__name(searchPipedFallback, "searchPipedFallback");
+async function onRequestGet4({ request }) {
+  const url = new URL(request.url);
+  const q = (url.searchParams.get("q") || "").trim();
+  const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  if (!q) return jsonResponse({ tracks: [] });
+  const tracks = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushUnique = /* @__PURE__ */ __name((list) => {
+    for (const t of list) {
+      if (t?.id && !seen.has(t.id)) {
+        seen.add(t.id);
+        tracks.push(t);
+      }
+    }
+  }, "pushUnique");
+  try {
+    const data = await ytmPost(
+      "search",
+      {
+        query: q,
+        params: "EgWKAQIIAWoKEAkQBRAKEAMQBA=="
+      },
+      cookie
+    );
+    pushUnique(extractTracksFromYtm(data, 28));
+  } catch {
+  }
+  if (tracks.length < 8) {
+    try {
+      const broad = await ytmPost("search", { query: q }, cookie);
+      pushUnique(extractTracksFromYtm(broad, 28));
+    } catch {
+    }
+  }
+  if (tracks.length === 0) {
+    pushUnique(await searchPipedFallback(q));
+  }
+  return jsonResponse({ tracks }, 200, {
+    "Cache-Control": cookie ? "private, no-store" : "public, max-age=300"
+  });
+}
+__name(onRequestGet4, "onRequestGet");
+
+// api/stream.js
+var CLIENTS = [
+  {
+    tag: "ANDROID_VR",
+    ua: VR_UA,
+    clientId: "28",
+    clientVer: "1.65.10",
+    buildClient: /* @__PURE__ */ __name(() => ({
+      clientName: "ANDROID_VR",
+      clientVersion: "1.65.10",
+      deviceMake: "Oculus",
+      deviceModel: "Quest 3",
+      osName: "Android",
+      osVersion: "12L",
+      androidSdkVersion: 32,
+      hl: "en",
+      gl: "US"
+    }), "buildClient")
+  },
+  {
+    tag: "TVHTML5_EMBED",
+    ua: TV_UA,
+    clientId: "85",
+    clientVer: "2.0",
+    thirdPartyEmbed: true,
+    buildClient: /* @__PURE__ */ __name(() => ({
+      clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+      clientVersion: "2.0",
+      hl: "en",
+      gl: "US"
+    }), "buildClient")
+  },
+  {
+    tag: "IOS",
+    ua: IOS_UA,
+    clientId: "5",
+    clientVer: "20.10.4",
+    buildClient: /* @__PURE__ */ __name(() => ({
+      clientName: "IOS",
+      clientVersion: "20.10.4",
+      deviceMake: "Apple",
+      deviceModel: "iPhone16,2",
+      osName: "iPhone",
+      osVersion: "18.3.2.22D82",
+      hl: "en",
+      gl: "US"
+    }), "buildClient")
+  },
+  {
+    tag: "WEB_EMBEDDED",
+    ua: WEB_REMIX_UA,
+    clientId: "56",
+    clientVer: "1.20250303.01.00",
+    thirdPartyEmbed: true,
+    buildClient: /* @__PURE__ */ __name(() => ({
+      clientName: "WEB_EMBEDDED_PLAYER",
+      clientVersion: "1.20250303.01.00",
+      hl: "en",
+      gl: "US"
+    }), "buildClient")
+  }
+];
+var PIPED_INSTANCES2 = [
+  "https://pipedapi.kavin.rocks",
+  "https://pipedapi.r4fo.com",
+  "https://api.piped.private.coffee",
+  "https://pipedapi.darkness.services",
+  "https://pipedapi.syncpundit.io"
+];
+var INVIDIOUS_INSTANCES = [
+  "https://invidious.f5.si",
+  "https://inv.nadeko.net",
+  "https://yewtu.be"
+];
+function scoreFormat(fmt, preferMp4, pinItag) {
+  const mime = (fmt.mimeType || "").toLowerCase();
+  if (!mime.startsWith("audio/")) return -1;
+  const isMp4 = mime.includes("mp4") || mime.includes("m4a") || mime.includes("mp4a");
+  const isOpus = mime.includes("opus") || mime.includes("webm");
+  if (preferMp4 && !isMp4) return -1;
+  const kbps = (fmt.averageBitrate || fmt.bitrate || 0) / 1e3;
+  let score = kbps;
+  if (preferMp4) score += 1e3;
+  else if (isOpus) score += 200;
+  else if (isMp4) score += 150;
+  const track = fmt.audioTrack;
+  if (track?.audioIsDefault) score += 300;
+  if (track?.displayName && /original/i.test(track.displayName)) score += 250;
+  if (pinItag && fmt.itag === pinItag) score += 5e3;
+  return score;
+}
+__name(scoreFormat, "scoreFormat");
+var sleep = /* @__PURE__ */ __name((ms) => new Promise((r) => setTimeout(r, ms)), "sleep");
+function raceFirst(tasks) {
+  return new Promise((resolve) => {
+    let pending = tasks.length;
+    if (!pending) return resolve(null);
+    for (const t of tasks) {
+      Promise.resolve(t).then((v) => {
+        if (v) resolve(v);
+      }).catch(() => {
+      }).finally(() => {
+        if (--pending === 0) resolve(null);
+      });
+    }
+  });
+}
+__name(raceFirst, "raceFirst");
+async function probeStreamUrl(streamUrl, ua) {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const resp = await fetch(streamUrl, {
+      headers: {
+        "User-Agent": ua || IOS_UA,
+        Range: "bytes=0-1",
+        Accept: "*/*"
+      },
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    const ok = resp.status === 200 || resp.status === 206;
+    const status = resp.status;
+    try {
+      await resp.body?.cancel();
+    } catch {
+    }
+    return { ok, status };
+  } catch (e) {
+    return { ok: false, status: e?.name === "AbortError" ? "timeout" : "err" };
+  }
+}
+__name(probeStreamUrl, "probeStreamUrl");
+async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts, pinItag) {
+  try {
+    const ctx = { client: spec.buildClient() };
+    if (spec.thirdPartyEmbed) ctx.thirdParty = { embedUrl: "https://www.youtube.com/" };
+    const headers = {
+      "Content-Type": "application/json",
+      "User-Agent": spec.ua,
+      "X-YouTube-Client-Name": spec.clientId,
+      "X-YouTube-Client-Version": spec.clientVer,
+      ...spec.thirdPartyEmbed ? authHeaders : {}
+    };
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+    let resp;
+    try {
+      resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({ videoId, context: ctx, contentCheckOk: true, racyCheckOk: true })
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (!resp.ok) {
+      attempts.push(`${spec.tag}: http_${resp.status}`);
+      return null;
+    }
+    const data = await resp.json();
+    const pStatus = data?.playabilityStatus?.status;
+    if (pStatus !== "OK") {
+      attempts.push(`${spec.tag}: ${pStatus || "NOT_OK"}`);
+      return null;
+    }
+    let best = null;
+    let bestScore = -1;
+    for (const f of data?.streamingData?.adaptiveFormats || []) {
+      if (!f.url) continue;
+      const sc = scoreFormat(f, preferMp4, pinItag);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = f;
+      }
+    }
+    if (!best?.url) {
+      attempts.push(`${spec.tag}: no_${preferMp4 ? "mp4_" : ""}audio_url`);
+      return null;
+    }
+    const probe = await probeStreamUrl(best.url, spec.ua);
+    if (!probe.ok) {
+      attempts.push(`${spec.tag}: probe_${probe.status}`);
+      return null;
+    }
+    const cleanMime = (best.mimeType || "audio/mp4").split(";")[0].trim();
+    const kbps = Math.round((best.averageBitrate || best.bitrate || 128e3) / 1e3);
+    const codec = cleanMime.includes("mp4") ? "AAC" : cleanMime.includes("webm") ? "Opus" : "Audio";
+    attempts.push(`${spec.tag}: ok_${probe.status}`);
+    return {
+      url: best.url,
+      mimeType: cleanMime,
+      itag: best.itag || 0,
+      ua: spec.ua,
+      source: spec.tag,
+      qualityLabel: `${codec} \xB7 ${Math.min(kbps, 320)} kbps`,
+      durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0
+    };
+  } catch (e) {
+    attempts.push(`${spec.tag}: ${e?.name === "AbortError" ? "timeout" : "exc"}`);
+    return null;
+  }
+}
+__name(resolveWithClient, "resolveWithClient");
+async function resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinItag) {
+  let authHeaders = {};
+  if (cookie) {
+    try {
+      authHeaders = await buildYtmAuthHeaders(cookie);
+    } catch {
+    }
+  }
+  return raceFirst(
+    CLIENTS.map(async (spec, i) => {
+      if (i > 0) await sleep(i * 300);
+      return resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts, pinItag);
+    })
+  );
+}
+__name(resolveWithInnerTube, "resolveWithInnerTube");
+async function tryPiped(base, videoId, preferMp4, attempts) {
+  const host = new URL(base).host;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4e3);
+    let resp;
+    try {
+      resp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
+        headers: { Accept: "application/json" },
+        signal: ctrl.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!resp.ok) {
+      attempts.push(`piped(${host}): http_${resp.status}`);
+      return null;
+    }
+    const data = await resp.json();
+    let streams = (data.audioStreams || []).filter((s) => s.url);
+    if (preferMp4) streams = streams.filter((s) => (s.mimeType || "").includes("mp4"));
+    if (!streams.length) {
+      attempts.push(`piped(${host}): empty`);
+      return null;
+    }
+    streams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const pick = streams[0];
+    const probe = await probeStreamUrl(pick.url, WEB_REMIX_UA);
+    if (!probe.ok) {
+      attempts.push(`piped(${host}): probe_${probe.status}`);
+      return null;
+    }
+    const cleanMime = (pick.mimeType || "audio/mp4").split(";")[0].trim();
+    const kbps = Math.round((pick.bitrate || 128e3) / 1e3);
+    attempts.push(`piped(${host}): ok_${probe.status}`);
+    return {
+      url: pick.url,
+      mimeType: cleanMime,
+      itag: pick.itag || 0,
+      ua: WEB_REMIX_UA,
+      source: "PIPED",
+      qualityLabel: `${cleanMime.includes("mp4") ? "AAC" : "Opus"} \xB7 ${Math.min(kbps, 320)} kbps`,
+      durationSec: Number(data.duration) || 0
+    };
+  } catch {
+    attempts.push(`piped(${host}): err`);
+    return null;
+  }
+}
+__name(tryPiped, "tryPiped");
+async function tryInvidious(base, videoId, preferMp4, attempts) {
+  const host = new URL(base).host;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4e3);
+    let resp;
+    try {
+      resp = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, {
+        headers: { Accept: "application/json" },
+        signal: ctrl.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!resp.ok) {
+      attempts.push(`inv(${host}): http_${resp.status}`);
+      return null;
+    }
+    const data = await resp.json();
+    let fmts = (data.adaptiveFormats || []).filter(
+      (f) => f.url && String(f.type || "").startsWith("audio/")
+    );
+    if (preferMp4) fmts = fmts.filter((f) => String(f.type || "").includes("mp4"));
+    if (!fmts.length) {
+      attempts.push(`inv(${host}): empty`);
+      return null;
+    }
+    fmts.sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+    const pick = fmts[0];
+    const proxiedUrl = pick.url.startsWith("/") ? `${base}${pick.url}` : `${base}/latest_version?id=${encodeURIComponent(videoId)}&itag=${encodeURIComponent(pick.itag || "140")}&local=true`;
+    let finalUrl = pick.url.startsWith("/") ? proxiedUrl : pick.url;
+    let probe = await probeStreamUrl(finalUrl, WEB_REMIX_UA);
+    if (!probe.ok && finalUrl !== proxiedUrl) {
+      finalUrl = proxiedUrl;
+      probe = await probeStreamUrl(finalUrl, WEB_REMIX_UA);
+    }
+    if (!probe.ok) {
+      attempts.push(`inv(${host}): probe_${probe.status}`);
+      return null;
+    }
+    const cleanMime = String(pick.type || "audio/mp4").split(";")[0].trim();
+    const kbps = Math.round((Number(pick.bitrate) || 128e3) / 1e3);
+    attempts.push(`inv(${host}): ok_${probe.status}`);
+    return {
+      url: finalUrl,
+      mimeType: cleanMime,
+      itag: Number(pick.itag) || 0,
+      ua: WEB_REMIX_UA,
+      source: "INVIDIOUS",
+      qualityLabel: `${cleanMime.includes("mp4") ? "AAC" : "Opus"} \xB7 ${Math.min(kbps, 320)} kbps`,
+      durationSec: Number(data.lengthSeconds) || 0
+    };
+  } catch {
+    attempts.push(`inv(${host}): err`);
+    return null;
+  }
+}
+__name(tryInvidious, "tryInvidious");
+function resolveWithFallbacks(videoId, preferMp4, attempts) {
+  return raceFirst([
+    ...PIPED_INSTANCES2.map((b) => tryPiped(b, videoId, preferMp4, attempts)),
+    ...INVIDIOUS_INSTANCES.map((b) => tryInvidious(b, videoId, preferMp4, attempts))
+  ]);
+}
+__name(resolveWithFallbacks, "resolveWithFallbacks");
+var INFLIGHT = /* @__PURE__ */ new Map();
+var STREAM_CACHE_SECONDS = 1500;
+async function resolveAudioStream(videoId, preferMp4, requestUrl, cookie = "", bypassCache = false) {
+  const key = `${videoId}|${preferMp4 ? 1 : 0}|${bypassCache ? 1 : 0}`;
+  const existing = INFLIGHT.get(key);
+  if (existing) return existing;
+  const job = doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache).finally(() => {
+    INFLIGHT.delete(key);
+  });
+  INFLIGHT.set(key, job);
+  return job;
+}
+__name(resolveAudioStream, "resolveAudioStream");
+async function doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache) {
+  const cache = caches.default;
+  const cacheKey = new Request(
+    `${new URL(requestUrl).origin}/__opus_stream_v3/${videoId}?mp4=${preferMp4 ? "1" : "0"}`
+  );
+  let pinItag = 0;
+  try {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const parsed = await cached.json();
+      if (!bypassCache) return { resolved: parsed, attempts: [`cache:${parsed.source || "hit"}`] };
+      pinItag = parsed.itag || 0;
+    }
+  } catch {
+  }
+  const attempts = [];
+  let resolved = await resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinItag);
+  if (!resolved) resolved = await resolveWithFallbacks(videoId, preferMp4, attempts);
+  if (resolved) {
+    try {
+      await cache.put(
+        cacheKey,
+        new Response(JSON.stringify(resolved), {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": `public, max-age=${STREAM_CACHE_SECONDS}`
+          }
+        })
+      );
+    } catch {
+    }
+  }
+  return { resolved, attempts };
+}
+__name(doResolve, "doResolve");
+async function onRequestOptions7() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+__name(onRequestOptions7, "onRequestOptions");
+async function onRequestPost4({ request }) {
+  const body = await request.json().catch(() => ({}));
+  const videoId = (body.id || "").trim();
+  const preferMp4 = body.prefer !== "webm";
+  const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return jsonResponse({ error: "Invalid video id" }, 400);
+  }
+  const { resolved, attempts } = await resolveAudioStream(
+    videoId,
+    preferMp4,
+    request.url,
+    cookie,
+    Boolean(body.refresh)
+  );
+  if (!resolved) {
+    return jsonResponse({ ok: false, error: "Unable to resolve audio stream", attempts }, 502, {
+      "Cache-Control": "no-store"
+    });
+  }
+  return jsonResponse(
+    {
+      ok: true,
+      id: videoId,
+      source: resolved.source,
+      mimeType: resolved.mimeType,
+      qualityLabel: resolved.qualityLabel,
+      durationSec: resolved.durationSec
+    },
+    200,
+    { "Cache-Control": "no-store" }
+  );
+}
+__name(onRequestPost4, "onRequestPost");
+async function onRequestGet5({ request }) {
+  const url = new URL(request.url);
+  const videoId = (url.searchParams.get("id") || "").trim();
+  const mode = url.searchParams.get("mode") || "audio";
+  const preferMp4 = url.searchParams.get("prefer") !== "webm";
+  const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return jsonResponse({ error: "Invalid video id" }, 400);
+  }
+  const { resolved, attempts } = await resolveAudioStream(
+    videoId,
+    preferMp4,
+    request.url,
+    cookie,
+    mode === "debug"
+  );
+  if (mode === "debug") {
+    return jsonResponse(
+      {
+        id: videoId,
+        ok: Boolean(resolved),
+        source: resolved?.source || null,
+        mimeType: resolved?.mimeType || null,
+        qualityLabel: resolved?.qualityLabel || null,
+        attempts
+      },
+      resolved ? 200 : 502,
+      { "Cache-Control": "no-store" }
+    );
+  }
+  if (!resolved) {
+    return jsonResponse({ error: "Unable to resolve audio stream", attempts }, 502, {
+      "Cache-Control": "no-store"
+    });
+  }
+  if (mode === "meta") {
+    return jsonResponse({
+      id: videoId,
+      source: resolved.source,
+      mimeType: resolved.mimeType,
+      qualityLabel: resolved.qualityLabel,
+      durationSec: resolved.durationSec
+    });
+  }
+  const rangeHeader = request.headers.get("Range");
+  const CHUNK = 8 * 1024 * 1024;
+  let upstreamRange = rangeHeader;
+  const m = rangeHeader && rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+  if (m) {
+    const start = Number(m[1]);
+    const end = m[2] === "" ? Infinity : Number(m[2]);
+    if (end - start + 1 > CHUNK) upstreamRange = `bytes=${start}-${start + CHUNK - 1}`;
+  }
+  const fetchStream = /* @__PURE__ */ __name(async (r, range) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1e4);
+    try {
+      return await fetch(r.url, {
+        headers: {
+          "User-Agent": r.ua,
+          Accept: "*/*",
+          ...range ? { Range: range } : {}
+        },
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }, "fetchStream");
+  const isBad = /* @__PURE__ */ __name((u) => !u || [403, 404, 410, 429].includes(u.status) || u.status >= 500, "isBad");
+  let activeResolved = resolved;
+  let upstream = null;
+  let lastError = "Upstream stream unavailable";
+  const note = /* @__PURE__ */ __name((u, err) => {
+    lastError = u ? `Upstream HTTP ${u.status}` : err?.name === "AbortError" ? "Upstream stream timed out" : "Upstream stream unavailable";
+  }, "note");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ranges = upstreamRange !== rangeHeader ? [upstreamRange, rangeHeader] : [upstreamRange];
+    for (const range of ranges) {
+      let u = null;
+      try {
+        u = await fetchStream(activeResolved, range);
+      } catch (e) {
+        note(null, e);
+      }
+      if (u && !isBad(u)) {
+        upstream = u;
+        break;
+      }
+      if (u) {
+        note(u);
+        try {
+          await u.body?.cancel();
+        } catch {
+        }
+      }
+    }
+    if (upstream || attempt === 1) break;
+    const freshRes = await resolveAudioStream(videoId, preferMp4, request.url, cookie, true);
+    if (!freshRes.resolved) {
+      return jsonResponse({ error: `Stream refresh failed (${lastError}) ${freshRes.attempts.slice(0, 4).join(" | ")}`, attempts: freshRes.attempts }, 502, {
+        "Cache-Control": "no-store"
+      });
+    }
+    activeResolved = freshRes.resolved;
+  }
+  if (!upstream) {
+    return jsonResponse({ error: lastError }, 504, { "Cache-Control": "no-store" });
+  }
+  if (upstream.status >= 400 && upstream.status !== 416) {
+    try {
+      await upstream.body?.cancel();
+    } catch {
+    }
+    return jsonResponse({ error: `Upstream HTTP ${upstream.status}` }, 502, { "Cache-Control": "no-store" });
+  }
+  const outHeaders = new Headers(CORS_HEADERS);
+  outHeaders.set("Content-Type", activeResolved.mimeType || upstream.headers.get("Content-Type") || "audio/mp4");
+  outHeaders.set("Accept-Ranges", "bytes");
+  outHeaders.set("Cache-Control", "private, no-cache, max-age=0");
+  outHeaders.set("Vary", "Range");
+  outHeaders.set("Access-Control-Expose-Headers", "X-Opus-Quality, X-Opus-Source, Content-Range, Content-Length");
+  outHeaders.set("X-Opus-Quality", activeResolved.qualityLabel);
+  if (activeResolved.source) outHeaders.set("X-Opus-Source", activeResolved.source);
+  const contentLength = upstream.headers.get("Content-Length");
+  const contentRange = upstream.headers.get("Content-Range");
+  if (contentLength) outHeaders.set("Content-Length", contentLength);
+  if (contentRange) outHeaders.set("Content-Range", contentRange);
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: outHeaders
+  });
+}
+__name(onRequestGet5, "onRequestGet");
+async function onRequestHead(context) {
+  const resp = await onRequestGet5(context);
+  return new Response(null, {
+    status: resp.status,
+    headers: resp.headers
+  });
+}
+__name(onRequestHead, "onRequestHead");
+
+// ../.wrangler/tmp/pages-OpLxMN/functionsRoutes-0.019165560380517532.mjs
+var routes = [
+  {
+    routePath: "/api/account",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions]
+  },
+  {
+    routePath: "/api/account",
+    mountPath: "/api",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost]
+  },
+  {
+    routePath: "/api/home",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet]
+  },
+  {
+    routePath: "/api/home",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions2]
+  },
+  {
+    routePath: "/api/home",
+    mountPath: "/api",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost2]
+  },
+  {
+    routePath: "/api/library",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions3]
+  },
+  {
+    routePath: "/api/library",
+    mountPath: "/api",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost3]
+  },
+  {
+    routePath: "/api/lyrics",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet2]
+  },
+  {
+    routePath: "/api/lyrics",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions4]
+  },
+  {
+    routePath: "/api/next",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet3]
+  },
+  {
+    routePath: "/api/next",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions5]
+  },
+  {
+    routePath: "/api/search",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet4]
+  },
+  {
+    routePath: "/api/search",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions6]
+  },
+  {
+    routePath: "/api/stream",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet5]
+  },
+  {
+    routePath: "/api/stream",
+    mountPath: "/api",
+    method: "HEAD",
+    middlewares: [],
+    modules: [onRequestHead]
+  },
+  {
+    routePath: "/api/stream",
+    mountPath: "/api",
+    method: "OPTIONS",
+    middlewares: [],
+    modules: [onRequestOptions7]
+  },
+  {
+    routePath: "/api/stream",
+    mountPath: "/api",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost4]
+  }
+];
+
+// C:/Users/KILLIN/AppData/Local/npm-cache/_npx/32026684e21afda6/node_modules/path-to-regexp/dist.es2015/index.js
+function lexer(str) {
+  var tokens = [];
+  var i = 0;
+  while (i < str.length) {
+    var char = str[i];
+    if (char === "*" || char === "+" || char === "?") {
+      tokens.push({ type: "MODIFIER", index: i, value: str[i++] });
+      continue;
+    }
+    if (char === "\\") {
+      tokens.push({ type: "ESCAPED_CHAR", index: i++, value: str[i++] });
+      continue;
+    }
+    if (char === "{") {
+      tokens.push({ type: "OPEN", index: i, value: str[i++] });
+      continue;
+    }
+    if (char === "}") {
+      tokens.push({ type: "CLOSE", index: i, value: str[i++] });
+      continue;
+    }
+    if (char === ":") {
+      var name = "";
+      var j = i + 1;
+      while (j < str.length) {
+        var code = str.charCodeAt(j);
+        if (
+          // `0-9`
+          code >= 48 && code <= 57 || // `A-Z`
+          code >= 65 && code <= 90 || // `a-z`
+          code >= 97 && code <= 122 || // `_`
+          code === 95
+        ) {
+          name += str[j++];
+          continue;
+        }
+        break;
+      }
+      if (!name)
+        throw new TypeError("Missing parameter name at ".concat(i));
+      tokens.push({ type: "NAME", index: i, value: name });
+      i = j;
+      continue;
+    }
+    if (char === "(") {
+      var count = 1;
+      var pattern = "";
+      var j = i + 1;
+      if (str[j] === "?") {
+        throw new TypeError('Pattern cannot start with "?" at '.concat(j));
+      }
+      while (j < str.length) {
+        if (str[j] === "\\") {
+          pattern += str[j++] + str[j++];
+          continue;
+        }
+        if (str[j] === ")") {
+          count--;
+          if (count === 0) {
+            j++;
+            break;
+          }
+        } else if (str[j] === "(") {
+          count++;
+          if (str[j + 1] !== "?") {
+            throw new TypeError("Capturing groups are not allowed at ".concat(j));
+          }
+        }
+        pattern += str[j++];
+      }
+      if (count)
+        throw new TypeError("Unbalanced pattern at ".concat(i));
+      if (!pattern)
+        throw new TypeError("Missing pattern at ".concat(i));
+      tokens.push({ type: "PATTERN", index: i, value: pattern });
+      i = j;
+      continue;
+    }
+    tokens.push({ type: "CHAR", index: i, value: str[i++] });
+  }
+  tokens.push({ type: "END", index: i, value: "" });
+  return tokens;
+}
+__name(lexer, "lexer");
+function parse(str, options) {
+  if (options === void 0) {
+    options = {};
+  }
+  var tokens = lexer(str);
+  var _a = options.prefixes, prefixes = _a === void 0 ? "./" : _a, _b = options.delimiter, delimiter = _b === void 0 ? "/#?" : _b;
+  var result = [];
+  var key = 0;
+  var i = 0;
+  var path = "";
+  var tryConsume = /* @__PURE__ */ __name(function(type) {
+    if (i < tokens.length && tokens[i].type === type)
+      return tokens[i++].value;
+  }, "tryConsume");
+  var mustConsume = /* @__PURE__ */ __name(function(type) {
+    var value2 = tryConsume(type);
+    if (value2 !== void 0)
+      return value2;
+    var _a2 = tokens[i], nextType = _a2.type, index = _a2.index;
+    throw new TypeError("Unexpected ".concat(nextType, " at ").concat(index, ", expected ").concat(type));
+  }, "mustConsume");
+  var consumeText = /* @__PURE__ */ __name(function() {
+    var result2 = "";
+    var value2;
+    while (value2 = tryConsume("CHAR") || tryConsume("ESCAPED_CHAR")) {
+      result2 += value2;
+    }
+    return result2;
+  }, "consumeText");
+  var isSafe = /* @__PURE__ */ __name(function(value2) {
+    for (var _i = 0, delimiter_1 = delimiter; _i < delimiter_1.length; _i++) {
+      var char2 = delimiter_1[_i];
+      if (value2.indexOf(char2) > -1)
+        return true;
+    }
+    return false;
+  }, "isSafe");
+  var safePattern = /* @__PURE__ */ __name(function(prefix2) {
+    var prev = result[result.length - 1];
+    var prevText = prefix2 || (prev && typeof prev === "string" ? prev : "");
+    if (prev && !prevText) {
+      throw new TypeError('Must have text between two parameters, missing text after "'.concat(prev.name, '"'));
+    }
+    if (!prevText || isSafe(prevText))
+      return "[^".concat(escapeString(delimiter), "]+?");
+    return "(?:(?!".concat(escapeString(prevText), ")[^").concat(escapeString(delimiter), "])+?");
+  }, "safePattern");
+  while (i < tokens.length) {
+    var char = tryConsume("CHAR");
+    var name = tryConsume("NAME");
+    var pattern = tryConsume("PATTERN");
+    if (name || pattern) {
+      var prefix = char || "";
+      if (prefixes.indexOf(prefix) === -1) {
+        path += prefix;
+        prefix = "";
+      }
+      if (path) {
+        result.push(path);
+        path = "";
+      }
+      result.push({
+        name: name || key++,
+        prefix,
+        suffix: "",
+        pattern: pattern || safePattern(prefix),
+        modifier: tryConsume("MODIFIER") || ""
+      });
+      continue;
+    }
+    var value = char || tryConsume("ESCAPED_CHAR");
+    if (value) {
+      path += value;
+      continue;
+    }
+    if (path) {
+      result.push(path);
+      path = "";
+    }
+    var open = tryConsume("OPEN");
+    if (open) {
+      var prefix = consumeText();
+      var name_1 = tryConsume("NAME") || "";
+      var pattern_1 = tryConsume("PATTERN") || "";
+      var suffix = consumeText();
+      mustConsume("CLOSE");
+      result.push({
+        name: name_1 || (pattern_1 ? key++ : ""),
+        pattern: name_1 && !pattern_1 ? safePattern(prefix) : pattern_1,
+        prefix,
+        suffix,
+        modifier: tryConsume("MODIFIER") || ""
+      });
+      continue;
+    }
+    mustConsume("END");
+  }
+  return result;
+}
+__name(parse, "parse");
+function match(str, options) {
+  var keys = [];
+  var re = pathToRegexp(str, keys, options);
+  return regexpToFunction(re, keys, options);
+}
+__name(match, "match");
+function regexpToFunction(re, keys, options) {
+  if (options === void 0) {
+    options = {};
+  }
+  var _a = options.decode, decode = _a === void 0 ? function(x) {
+    return x;
+  } : _a;
+  return function(pathname) {
+    var m = re.exec(pathname);
+    if (!m)
+      return false;
+    var path = m[0], index = m.index;
+    var params = /* @__PURE__ */ Object.create(null);
+    var _loop_1 = /* @__PURE__ */ __name(function(i2) {
+      if (m[i2] === void 0)
+        return "continue";
+      var key = keys[i2 - 1];
+      if (key.modifier === "*" || key.modifier === "+") {
+        params[key.name] = m[i2].split(key.prefix + key.suffix).map(function(value) {
+          return decode(value, key);
+        });
+      } else {
+        params[key.name] = decode(m[i2], key);
+      }
+    }, "_loop_1");
+    for (var i = 1; i < m.length; i++) {
+      _loop_1(i);
+    }
+    return { path, index, params };
+  };
+}
+__name(regexpToFunction, "regexpToFunction");
+function escapeString(str) {
+  return str.replace(/([.+*?=^!:${}()[\]|/\\])/g, "\\$1");
+}
+__name(escapeString, "escapeString");
+function flags(options) {
+  return options && options.sensitive ? "" : "i";
+}
+__name(flags, "flags");
+function regexpToRegexp(path, keys) {
+  if (!keys)
+    return path;
+  var groupsRegex = /\((?:\?<(.*?)>)?(?!\?)/g;
+  var index = 0;
+  var execResult = groupsRegex.exec(path.source);
+  while (execResult) {
+    keys.push({
+      // Use parenthesized substring match if available, index otherwise
+      name: execResult[1] || index++,
+      prefix: "",
+      suffix: "",
+      modifier: "",
+      pattern: ""
+    });
+    execResult = groupsRegex.exec(path.source);
+  }
+  return path;
+}
+__name(regexpToRegexp, "regexpToRegexp");
+function arrayToRegexp(paths, keys, options) {
+  var parts = paths.map(function(path) {
+    return pathToRegexp(path, keys, options).source;
+  });
+  return new RegExp("(?:".concat(parts.join("|"), ")"), flags(options));
+}
+__name(arrayToRegexp, "arrayToRegexp");
+function stringToRegexp(path, keys, options) {
+  return tokensToRegexp(parse(path, options), keys, options);
+}
+__name(stringToRegexp, "stringToRegexp");
+function tokensToRegexp(tokens, keys, options) {
+  if (options === void 0) {
+    options = {};
+  }
+  var _a = options.strict, strict = _a === void 0 ? false : _a, _b = options.start, start = _b === void 0 ? true : _b, _c = options.end, end = _c === void 0 ? true : _c, _d = options.encode, encode = _d === void 0 ? function(x) {
+    return x;
+  } : _d, _e = options.delimiter, delimiter = _e === void 0 ? "/#?" : _e, _f = options.endsWith, endsWith = _f === void 0 ? "" : _f;
+  var endsWithRe = "[".concat(escapeString(endsWith), "]|$");
+  var delimiterRe = "[".concat(escapeString(delimiter), "]");
+  var route = start ? "^" : "";
+  for (var _i = 0, tokens_1 = tokens; _i < tokens_1.length; _i++) {
+    var token = tokens_1[_i];
+    if (typeof token === "string") {
+      route += escapeString(encode(token));
+    } else {
+      var prefix = escapeString(encode(token.prefix));
+      var suffix = escapeString(encode(token.suffix));
+      if (token.pattern) {
+        if (keys)
+          keys.push(token);
+        if (prefix || suffix) {
+          if (token.modifier === "+" || token.modifier === "*") {
+            var mod = token.modifier === "*" ? "?" : "";
+            route += "(?:".concat(prefix, "((?:").concat(token.pattern, ")(?:").concat(suffix).concat(prefix, "(?:").concat(token.pattern, "))*)").concat(suffix, ")").concat(mod);
+          } else {
+            route += "(?:".concat(prefix, "(").concat(token.pattern, ")").concat(suffix, ")").concat(token.modifier);
+          }
+        } else {
+          if (token.modifier === "+" || token.modifier === "*") {
+            throw new TypeError('Can not repeat "'.concat(token.name, '" without a prefix and suffix'));
+          }
+          route += "(".concat(token.pattern, ")").concat(token.modifier);
+        }
+      } else {
+        route += "(?:".concat(prefix).concat(suffix, ")").concat(token.modifier);
+      }
+    }
+  }
+  if (end) {
+    if (!strict)
+      route += "".concat(delimiterRe, "?");
+    route += !options.endsWith ? "$" : "(?=".concat(endsWithRe, ")");
+  } else {
+    var endToken = tokens[tokens.length - 1];
+    var isEndDelimited = typeof endToken === "string" ? delimiterRe.indexOf(endToken[endToken.length - 1]) > -1 : endToken === void 0;
+    if (!strict) {
+      route += "(?:".concat(delimiterRe, "(?=").concat(endsWithRe, "))?");
+    }
+    if (!isEndDelimited) {
+      route += "(?=".concat(delimiterRe, "|").concat(endsWithRe, ")");
+    }
+  }
+  return new RegExp(route, flags(options));
+}
+__name(tokensToRegexp, "tokensToRegexp");
+function pathToRegexp(path, keys, options) {
+  if (path instanceof RegExp)
+    return regexpToRegexp(path, keys);
+  if (Array.isArray(path))
+    return arrayToRegexp(path, keys, options);
+  return stringToRegexp(path, keys, options);
+}
+__name(pathToRegexp, "pathToRegexp");
+
+// C:/Users/KILLIN/AppData/Local/npm-cache/_npx/32026684e21afda6/node_modules/wrangler/templates/pages-template-worker.ts
+var escapeRegex = /[.+?^${}()|[\]\\]/g;
+function getOriginalPathPrefix(requestPath, normalizedPrefix) {
+  let end = 0;
+  for (let index = 0; index < normalizedPrefix.length; index++) {
+    end++;
+    if (normalizedPrefix[index] === "/") {
+      while (requestPath[end] === "/") {
+        end++;
+      }
+    }
+  }
+  return requestPath.slice(0, end);
+}
+__name(getOriginalPathPrefix, "getOriginalPathPrefix");
+function* executeRequest(request) {
+  const requestPath = new URL(request.url).pathname;
+  const normalizedRequestPath = requestPath.replace(/\/+/g, "/");
+  for (const route of [...routes].reverse()) {
+    if (route.method && route.method !== request.method) {
+      continue;
+    }
+    const routeMatcher = match(route.routePath.replace(escapeRegex, "\\$&"), {
+      end: false
+    });
+    const mountMatcher = match(route.mountPath.replace(escapeRegex, "\\$&"), {
+      end: false
+    });
+    const matchResult = routeMatcher(requestPath) || routeMatcher(normalizedRequestPath);
+    const originalMountMatch = mountMatcher(requestPath);
+    const mountMatchResult = originalMountMatch || mountMatcher(normalizedRequestPath);
+    if (matchResult && mountMatchResult) {
+      const path = originalMountMatch ? originalMountMatch.path : getOriginalPathPrefix(requestPath, mountMatchResult.path);
+      for (const handler of route.middlewares.flat()) {
+        yield {
+          handler,
+          params: matchResult.params,
+          path
+        };
+      }
+    }
+  }
+  for (const route of routes) {
+    if (route.method && route.method !== request.method) {
+      continue;
+    }
+    const routeMatcher = match(route.routePath.replace(escapeRegex, "\\$&"), {
+      end: true
+    });
+    const mountMatcher = match(route.mountPath.replace(escapeRegex, "\\$&"), {
+      end: false
+    });
+    const matchResult = routeMatcher(requestPath);
+    const mountMatchResult = mountMatcher(requestPath);
+    if (matchResult && mountMatchResult && route.modules.length) {
+      for (const handler of route.modules.flat()) {
+        yield {
+          handler,
+          params: matchResult.params,
+          path: matchResult.path
+        };
+      }
+      break;
+    }
+  }
+}
+__name(executeRequest, "executeRequest");
+var pages_template_worker_default = {
+  async fetch(originalRequest, env, workerContext) {
+    let request = originalRequest;
+    const handlerIterator = executeRequest(request);
+    let data = {};
+    let isFailOpen = false;
+    const next = /* @__PURE__ */ __name(async (input, init) => {
+      if (input !== void 0) {
+        let url = input;
+        if (typeof input === "string") {
+          url = new URL(input, request.url).toString();
+        }
+        request = new Request(url, init);
+      }
+      const result = handlerIterator.next();
+      if (result.done === false) {
+        const { handler, params, path } = result.value;
+        const context = {
+          request: new Request(request.clone()),
+          functionPath: path,
+          next,
+          params,
+          get data() {
+            return data;
+          },
+          set data(value) {
+            if (typeof value !== "object" || value === null) {
+              throw new Error("context.data must be an object");
+            }
+            data = value;
+          },
+          env,
+          waitUntil: workerContext.waitUntil.bind(workerContext),
+          passThroughOnException: /* @__PURE__ */ __name(() => {
+            isFailOpen = true;
+          }, "passThroughOnException")
+        };
+        const response = await handler(context);
+        if (!(response instanceof Response)) {
+          throw new Error("Your Pages function should return a Response");
+        }
+        return cloneResponse(response);
+      } else if ("ASSETS") {
+        const response = await env["ASSETS"].fetch(request);
+        return cloneResponse(response);
+      } else {
+        const response = await fetch(request);
+        return cloneResponse(response);
+      }
+    }, "next");
+    try {
+      return await next();
+    } catch (error) {
+      if (isFailOpen) {
+        const response = await env["ASSETS"].fetch(request);
+        return cloneResponse(response);
+      }
+      throw error;
+    }
+  }
+};
+var cloneResponse = /* @__PURE__ */ __name((response) => (
+  // https://fetch.spec.whatwg.org/#null-body-status
+  new Response(
+    [101, 204, 205, 304].includes(response.status) ? null : response.body,
+    response
+  )
+), "cloneResponse");
+export {
+  pages_template_worker_default as default
+};

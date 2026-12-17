@@ -33,8 +33,11 @@ export class OpusAudioEngine {
     this.consecutiveErrors = 0;
     this.retriedTrackId = null;
     this.blobTriedId = null;
+    this.progTriedId = null;
     this.blobUrl = null;
     this.webmFallback = new Set();
+    this.iosUseProgressive = false;
+    this.progTriedId = null;
     this.metaDuration = null;
     this.endHandledFor = null;
     this.prefetchedId = null;
@@ -105,8 +108,10 @@ export class OpusAudioEngine {
   streamUrlFor(track) {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
-    const prefer = !IS_IOS && this.webmFallback.has(track.id) ? "webm" : "mp4";
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=20`;
+    const prefer = IS_IOS
+      ? (this.iosUseProgressive ? "prog" : "mp4")
+      : (this.webmFallback.has(track.id) ? "webm" : "mp4");
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=21`;
   }
 
   setBuffering(on) {
@@ -221,6 +226,32 @@ export class OpusAudioEngine {
     const still = () => requestId === this.playRequestId && this.currentTrack?.id === track.id;
     this.setBuffering(false);
 
+    // Step 0 (iOS): If DASH-fragmented itag 140 hit code4 (MEDIA_ERR_SRC_NOT_SUPPORTED),
+    // switch immediately to progressive non-fragmented MP4 (itag 18) and remember for this iOS session!
+    if (IS_IOS && !track.isLocal && !this.iosUseProgressive && this.progTriedId !== track.id && (this.lastMediaError === "code4" || reason === "error")) {
+      this.progTriedId = track.id;
+      this.iosUseProgressive = true;
+      this.errorRetrying = true;
+      this.setBuffering(true);
+      try {
+        const target = this.deck;
+        const resumeAt = Number.isFinite(target.currentTime) ? target.currentTime : 0;
+        target.pause();
+        target.muted = false;
+        target.volume = 1;
+        target.src = `${this.streamUrlFor(track)}&p=${Date.now()}`;
+        if (resumeAt > 1) {
+          target.addEventListener("loadedmetadata", () => { try { target.currentTime = resumeAt; } catch {} }, { once: true });
+        }
+        this.bufferingSince = Date.now();
+        this.errorRetrying = false;
+        await target.play();
+        return;
+      } catch {}
+      finally { this.errorRetrying = false; }
+      if (!still()) return;
+    }
+
     // Step 1: Refresh normal stream URL first (fast, low memory)
     if (!track.isLocal && this.retriedTrackId !== track.id) {
       this.retriedTrackId = track.id;
@@ -237,7 +268,7 @@ export class OpusAudioEngine {
           },
           body: JSON.stringify({
             id: track.id,
-            prefer: this.webmFallback.has(track.id) ? "webm" : "mp4",
+            prefer: IS_IOS ? (this.iosUseProgressive ? "prog" : "mp4") : (this.webmFallback.has(track.id) ? "webm" : "mp4"),
             refresh: true,
           }),
         });
@@ -425,7 +456,7 @@ export class OpusAudioEngine {
       const tid = activeTrack.id;
       setTimeout(() => {
         if (this.currentTrack?.id !== tid) return;
-        fetch(`/api/stream?id=${encodeURIComponent(tid)}&mode=meta&prefer=mp4`)
+        fetch(`/api/stream?id=${encodeURIComponent(tid)}&mode=meta&prefer=${IS_IOS && this.iosUseProgressive ? 'prog' : 'mp4'}`)
           .then((r) => (r.ok ? r.json() : null))
           .then((m) => {
             if (m?.qualityLabel && this.currentTrack?.id === tid) {
@@ -615,7 +646,7 @@ export class OpusAudioEngine {
   prewarmNextTrack(nextTrack) {
     if (!nextTrack || nextTrack.isLocal || this.prefetchedId === nextTrack.id) return;
     this.prefetchedId = nextTrack.id;
-    fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=mp4`).catch(() => {});
+    fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=${IS_IOS && this.iosUseProgressive ? 'prog' : 'mp4'}`).catch(() => {});
   }
 
   setSleepTimer(minutes) {
