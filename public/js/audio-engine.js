@@ -49,42 +49,27 @@ export class OpusAudioEngine {
   }
 
   createAudioElement() {
-    const el = new Audio();
+    const el = document.createElement("audio");
     el.preload = "auto";
     el.muted = false;
     el.volume = 1;
+    el.hidden = true;
     el.setAttribute("playsinline", "");
     el.setAttribute("webkit-playsinline", "");
+    el.setAttribute("x-webkit-airplay", "allow");
+    if (document.body) {
+      document.body.appendChild(el);
+    } else {
+      window.addEventListener("DOMContentLoaded", () => document.body.appendChild(el), { once: true });
+    }
     return el;
   }
 
-  unlockForIOS(skipActive = false) {
-    if (this.unlocked) return;
+  unlockForIOS() {
+    // On iOS Safari, NEVER play a silent WAV on a second <audio> element —
+    // iOS has a single AVAudioSession per page and a second deck steals/mutes audio focus.
+    // The user tap on a track or Play button already unlocks activeDeck directly.
     this.unlocked = true;
-    // Never mute or overwrite activeDeck when playTrack() is already starting real audio
-    // (that caused a race where activeDeck stayed muted = true with zero sound!)
-    const targets = skipActive ? [this.spareDeck] : [this.spareDeck];
-    for (const d of targets) {
-      if (!d.src) {
-        d.src = SILENT_WAV;
-        d.muted = false;
-        d.volume = 0.01;
-        const p = d.play();
-        if (p && p.then) {
-          p.then(() => {
-            if (d.src === SILENT_WAV) {
-              d.pause();
-              d.currentTime = 0;
-            }
-            d.muted = false;
-            d.volume = 1;
-          }).catch(() => {
-            d.muted = false;
-            d.volume = 1;
-          });
-        }
-      }
-    }
   }
 
   get currentTrack() {
@@ -276,30 +261,24 @@ export class OpusAudioEngine {
     this.updateMediaSessionMetadata(activeTrack);
     this.emit(true);
 
-    // Fetch quality metadata asynchronously (non-blocking)
-    if (!activeTrack.isLocal) {
-      fetch(`/api/stream?id=${encodeURIComponent(activeTrack.id)}&mode=meta&prefer=mp4`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((m) => {
-          if (m?.qualityLabel && this.currentTrack?.id === activeTrack.id) {
-            this.qualityLabel = m.qualityLabel;
-            if (m.durationSec && !activeTrack.durationSec) activeTrack.durationSec = m.durationSec;
-            this.emit();
-          }
-        })
-        .catch(() => {});
-    } else {
+    if (activeTrack.isLocal) {
       this.qualityLabel = "Local Audio";
-    }
-
-    // If user is signed in to YouTube Music, warm stream metadata with their cookie first
-    const ytmCookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
-    if (!activeTrack.isLocal && ytmCookie) {
-      fetch("/api/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-YTM-Cookie": ytmCookie },
-        body: JSON.stringify({ id: activeTrack.id, prefer: "mp4" }),
-      }).catch(() => {});
+    } else {
+      // Delay meta lookup slightly so the actual <audio> stream gets first priority on the edge
+      const tid = activeTrack.id;
+      setTimeout(() => {
+        if (this.currentTrack?.id !== tid) return;
+        fetch(`/api/stream?id=${encodeURIComponent(tid)}&mode=meta&prefer=mp4`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((m) => {
+            if (m?.qualityLabel && this.currentTrack?.id === tid) {
+              this.qualityLabel = m.qualityLabel;
+              if (m.durationSec && !activeTrack.durationSec) activeTrack.durationSec = m.durationSec;
+              this.emit();
+            }
+          })
+          .catch(() => {});
+      }, 900);
     }
 
     // Reuse the SAME activeDeck so iOS Safari keeps playing even when minimized/locked
@@ -553,7 +532,9 @@ export class OpusAudioEngine {
   }
 
   startTicker() {
+    let tickCount = 0;
     setInterval(() => {
+      tickCount += 1;
       if (!this.currentTrack) return;
 
       // Sleep timer check
@@ -589,7 +570,9 @@ export class OpusAudioEngine {
           this.startDesktopCrossfade(nextIdx, cfSec);
         }
 
-        this.updatePositionState();
+        if (tickCount % 20 === 0) {
+          this.updatePositionState();
+        }
       }
       this.emit();
     }, 250);

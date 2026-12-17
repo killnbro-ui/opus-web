@@ -9,6 +9,7 @@
   --glass-highlight: rgba(255, 255, 255, 0.08);
   --text: #f5f5f7;
   --muted: rgba(245, 245, 247, 0.62);
+  --text-dim: var(--muted);
   --accent: #ffffff;
   --accent-on: #0d0d12;
   --danger: #ff5c77;
@@ -60,6 +61,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  height: 100dvh;
   background: var(--bg);
   color: var(--text);
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
@@ -662,15 +664,107 @@ body.no-glass .glass {
   padding: 8px 0 18px;
 }
 .np-art {
-  width: min(100%, 330px);
+  width: min(76vw, 310px, 38dvh);
   aspect-ratio: 1;
   border-radius: 24px;
   object-fit: cover;
   box-shadow: 0 24px 54px rgba(0, 0, 0, 0.55);
   transition: transform 0.35s var(--ease-glide), border-radius 0.3s ease;
 }
-.np-sheet[data-style="classic"] .np-art { border-radius: 18px; }
-.np-sheet[data-style="adaptive"] .np-art { border-radius: 30px; }
+/* Now Playing Style 1: Blur Glass (default — rich blurred backdrop + frosted pills) */
+.np-sheet[data-style="blur"] .np-backdrop {
+  filter: blur(44px) saturate(1.6) brightness(0.58);
+  transform: scale(1.14);
+}
+.np-sheet[data-style="blur"] .np-art {
+  border-radius: 24px;
+}
+
+/* Now Playing Style 2: Adaptive (full-bleed hero artwork fading cleanly into bottom controls) */
+.np-sheet[data-style="adaptive"] .np-backdrop {
+  inset: 0;
+  height: 62%;
+  filter: none;
+  transform: none;
+  background-position: center top;
+}
+.np-sheet[data-style="adaptive"] .np-backdrop-scrim {
+  background: linear-gradient(
+    180deg,
+    rgba(8, 8, 12, 0.34) 0%,
+    rgba(8, 8, 12, 0.08) 26%,
+    rgba(8, 8, 12, 0.82) 56%,
+    rgba(8, 8, 12, 0.98) 72%,
+    #08080c 100%
+  );
+}
+.np-sheet[data-style="adaptive"] .np-art-wrap {
+  min-height: 220px;
+}
+.np-sheet[data-style="adaptive"] .np-art {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Now Playing Style 3: Classic (clean theme-matched background — adapts to Dark/AMOLED/Light/Pink) */
+.np-sheet[data-style="classic"] {
+  background: var(--bg);
+  color: var(--text);
+}
+.np-sheet[data-style="classic"] .np-backdrop,
+.np-sheet[data-style="classic"] .np-backdrop-scrim {
+  opacity: 0;
+  pointer-events: none;
+}
+.np-sheet[data-style="classic"] .np-art {
+  border-radius: 18px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.28);
+}
+.np-sheet[data-style="classic"] .np-handle {
+  background: var(--muted);
+}
+.np-sheet[data-style="classic"] .np-mode-tabs,
+.np-sheet[data-style="classic"] .np-center-pill,
+.np-sheet[data-style="classic"] .sync-pill {
+  background: var(--glass-bg);
+  border-color: var(--glass-border);
+}
+.np-sheet[data-style="classic"] .np-tab,
+.np-sheet[data-style="classic"] .np-artist,
+.np-sheet[data-style="classic"] .np-time-row,
+.np-sheet[data-style="classic"] .np-inline-lyric,
+.np-sheet[data-style="classic"] .np-dock-btn,
+.np-sheet[data-style="classic"] .np-pill-btn {
+  color: var(--muted);
+}
+.np-sheet[data-style="classic"] .np-tab.active {
+  background: var(--accent);
+  color: var(--accent-on);
+}
+.np-sheet[data-style="classic"] .np-title,
+.np-sheet[data-style="classic"] .np-icon-btn,
+.np-sheet[data-style="classic"] .np-tbtn,
+.np-sheet[data-style="classic"] .np-inline-lyric.has-lyric,
+.np-sheet[data-style="classic"] .sync-pill button {
+  color: var(--text);
+}
+.np-sheet[data-style="classic"] .np-play-btn {
+  background: var(--accent);
+  color: var(--accent-on);
+}
+.np-sheet[data-style="classic"] .np-seek::-webkit-slider-runnable-track {
+  background: var(--glass-border);
+}
+.np-sheet[data-style="classic"] .np-seek::-webkit-slider-thumb {
+  background: var(--accent);
+}
+.np-sheet[data-style="classic"] .lyric-line {
+  color: var(--muted);
+}
+.np-sheet[data-style="classic"] .lyric-line.active {
+  color: var(--text);
+  text-shadow: none;
+}
 
 /* Title dead-center aligned with inline actions (matches Opus Android v1.2) */
 .np-info-block { margin-bottom: 14px; }

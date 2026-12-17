@@ -501,7 +501,7 @@ export async function onRequestGet({ request }) {
   const outHeaders = new Headers(CORS_HEADERS);
   outHeaders.set("Content-Type", resolved.mimeType || upstream.headers.get("Content-Type") || "audio/mp4");
   outHeaders.set("Accept-Ranges", "bytes");
-  outHeaders.set("Cache-Control", "no-store");
+  outHeaders.set("Cache-Control", "public, max-age=3600");
   outHeaders.set("X-Opus-Quality", resolved.qualityLabel);
   if (resolved.source) outHeaders.set("X-Opus-Source", resolved.source);
 
