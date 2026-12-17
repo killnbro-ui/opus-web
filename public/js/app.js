@@ -768,7 +768,7 @@ function renderMain() {
       </div>
 
       <div class="settings-group glass">
-        <h3 class="settings-group-title">Diagnostics · Opus Web v2.1</h3>
+        <h3 class="settings-group-title">Diagnostics · Opus Web v2.2</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button id="diagStreamBtn" class="pill-action glass">Test Audio Stream</button>
           <button id="forceReloadBtn" class="pill-action glass">Clear Cache & Reload</button>
@@ -853,8 +853,13 @@ function renderMain() {
             headers: cookie ? { "X-YTM-Cookie": cookie } : {},
           });
           const d = await r.json();
+          let hlsNote = "";
+          if (d.ok) {
+            const hr = await fetch("/api/stream?id=dQw4w9WgXcQ&mode=hls");
+            hlsNote = hr.ok ? ` · HLS v7 OK (${hr.headers.get("X-Opus-Segments") || "?"} segs)` : ` · HLS ${hr.status}`;
+          }
           diagOut.textContent = d.ok
-            ? `OK via ${d.source} (${d.qualityLabel}) · ${(d.attempts || []).join(" | ")}`
+            ? `OK via ${d.source} (${d.qualityLabel})${hlsNote} · ${(d.attempts || []).join(" | ")}`
             : `FAILED · ${(d.attempts || [d.error]).join(" | ")}`;
         } catch (e) {
           diagOut.textContent = `Error: ${e.message}`;

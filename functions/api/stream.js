@@ -8,10 +8,10 @@ import {
   jsonResponse,
 } from "./_innertube.js";
 
-// Multi-client zero-cost audio extractor + verified HTTP Range (206 Partial Content) proxy.
+// Multi-client zero-cost audio extractor + verified HTTP Range (206 Partial Content) proxy
+// + Native Apple HLS v7 fMP4 (.m3u8 via ISO-BMFF sidx parsing) for iOS Safari <audio>.
 // Priority: ANDROID_VR (no PO-token needed) -> TVHTML5_EMBED -> IOS -> WEB_EMBEDDED -> Piped -> Invidious.
-// Strictly validates stereo AAC-LC / HE-AAC (mp4a.40.2 / mp4a.40.5, itags 140/141/139) for iOS Safari
-// so MP4 containers carrying Dolby ec-3 / Opus / 5.1 surround never trigger MEDIA_ERR_SRC_NOT_SUPPORTED (code4).
+// Strictly validates stereo AAC-LC / HE-AAC (mp4a.40.2 / mp4a.40.5, itags 140/141/139) for iOS Safari.
 
 const CLIENTS = [
   {
@@ -89,7 +89,6 @@ const INVIDIOUS_INSTANCES = [
   "https://yewtu.be",
 ];
 
-// Stereo AAC-LC / HE-AAC itags natively decoded by iOS Safari AVFoundation
 const SAFARI_AAC_ITAGS = new Set([140, 141, 139]);
 const UNSUPPORTED_CODEC_RE = /\b(ec-3|ac-3|opus|flac|vorbis|alac|dtsc|dtse|dtsh|dtsl)\b/i;
 
@@ -106,10 +105,9 @@ function isSafariCompatibleAac(mimeType, itag, audioChannels = 2, explicitCodec 
 
   if (!mime.startsWith("audio/")) return false;
   if (!(mime.includes("mp4") || mime.includes("m4a") || mime.includes("aac"))) return false;
-  if (channels > 2) return false; // Reject 5.1 / multichannel surround
+  if (channels > 2) return false;
   if (UNSUPPORTED_CODEC_RE.test(mime) || UNSUPPORTED_CODEC_RE.test(codec)) return false;
 
-  // Strictly require mp4a.40.* (AAC-LC / HE-AAC) or known stereo AAC itag
   if (codec) {
     return /^mp4a\.40(?:\.(?:2|5|29))?$/i.test(codec);
   }
@@ -124,7 +122,6 @@ function scoreFormat(fmt, preferMp4, pinItag) {
   const channels = Number(fmt.audioChannels) || 2;
 
   if (preferMp4) {
-    // Strictly reject non-AAC MP4 (e.g. Dolby ec-3, MP4-wrapped Opus, 5.1 surround) and WebM
     if (!isSafariCompatibleAac(mime, itag, channels)) return -1;
   }
 
@@ -132,7 +129,6 @@ function scoreFormat(fmt, preferMp4, pinItag) {
   let score = kbps;
 
   if (preferMp4) {
-    // Strongly prefer stereo AAC-LC (mp4a.40.2, itag 140 / 141) over HE-AAC (139)
     if (itag === 140 || itag === 141) score += 2000;
     else if (codec === "mp4a.40.2") score += 1800;
     else score += 1000;
@@ -146,6 +142,20 @@ function scoreFormat(fmt, preferMp4, pinItag) {
   if (track?.displayName && /original/i.test(track.displayName)) score += 250;
   if (pinItag && itag === pinItag) score += 5000;
   return score;
+}
+
+function parseRangeObj(r) {
+  if (!r) return null;
+  if (typeof r === "string") {
+    const m = r.match(/^(\d+)-(\d+)$/);
+    return m ? { start: Number(m[1]), end: Number(m[2]) } : null;
+  }
+  const start = Number(r.start);
+  const end = Number(r.end);
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+    return { start, end };
+  }
+  return null;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -221,8 +231,6 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
     let best = null;
     let bestScore = -1;
     if (preferMode === "prog") {
-      // Non-fragmented progressive MP4 (itag 18: mp42 + stereo AAC-LC mp4a.40.2).
-      // Works 100% natively in iOS Safari <audio> even when DASH-fragmented itag 140 throws code4.
       const progFormats = (data?.streamingData?.formats || []).filter(
         (f) => f.url && String(f.mimeType || "").toLowerCase().includes("mp4")
       );
@@ -249,7 +257,11 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
     const cleanMime = (best.mimeType || (preferMode === "prog" ? "video/mp4" : "audio/mp4")).split(";")[0].trim();
     const codec = extractCodec(best.mimeType) || "mp4a.40.2";
     const kbps = Math.round((best.averageBitrate || best.bitrate || 128000) / 1000);
-    const labelCodec = preferMode === "prog" ? "AAC · Progressive" : codec.startsWith("mp4a") ? `AAC · ${Math.min(kbps, 320)} kbps` : `Opus · ${Math.min(kbps, 320)} kbps`;
+    const labelCodec = preferMode === "prog"
+      ? "AAC · Progressive"
+      : codec.startsWith("mp4a")
+      ? `AAC · ${Math.min(kbps, 320)} kbps`
+      : `Opus · ${Math.min(kbps, 320)} kbps`;
     attempts.push(`${spec.tag}: ok_${probe.status}(itag${best.itag || 0}/${codec})`);
     return {
       url: best.url,
@@ -260,6 +272,8 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
       source: spec.tag,
       qualityLabel: labelCodec,
       durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
+      initRange: parseRangeObj(best.initRange),
+      indexRange: parseRangeObj(best.indexRange),
     };
   } catch (e) {
     attempts.push(`${spec.tag}: ${e?.name === "AbortError" ? "timeout" : "exc"}`);
@@ -330,6 +344,10 @@ async function tryPiped(base, videoId, preferMode, attempts) {
       source: "PIPED",
       qualityLabel: `${codec.startsWith("mp4a") ? "AAC" : "Opus"} · ${Math.min(kbps, 320)} kbps`,
       durationSec: Number(data.duration) || 0,
+      initRange: Number.isFinite(pick.initStart) && Number.isFinite(pick.initEnd)
+        ? { start: pick.initStart, end: pick.initEnd } : null,
+      indexRange: Number.isFinite(pick.indexStart) && Number.isFinite(pick.indexEnd)
+        ? { start: pick.indexStart, end: pick.indexEnd } : null,
     };
   } catch {
     attempts.push(`piped(${host}): err`);
@@ -397,6 +415,8 @@ async function tryInvidious(base, videoId, preferMode, attempts) {
       source: "INVIDIOUS",
       qualityLabel: `${codec.startsWith("mp4a") ? "AAC" : "Opus"} · ${Math.min(kbps, 320)} kbps`,
       durationSec: Number(data.lengthSeconds) || 0,
+      initRange: parseRangeObj(pick.init),
+      indexRange: parseRangeObj(pick.index),
     };
   } catch {
     attempts.push(`inv(${host}): err`);
@@ -409,6 +429,145 @@ function resolveWithFallbacks(videoId, preferMode, attempts) {
     ...PIPED_INSTANCES.map((b) => tryPiped(b, videoId, preferMode, attempts)),
     ...INVIDIOUS_INSTANCES.map((b) => tryInvidious(b, videoId, preferMode, attempts)),
   ]);
+}
+
+// ISO/IEC 14496-12 §8.16.3 Segment Index Box (sidx) parser for wrapping YouTube DASH fMP4
+// (itag 140) into an RFC 8216 Apple HLS v7 VOD playlist (#EXT-X-MAP + #EXT-X-BYTERANGE).
+export function parseSidxBox(buf, sidxFileOffset) {
+  if (!buf || buf.byteLength < 32) return null;
+  const dv = new DataView(buf);
+  const boxSize = dv.getUint32(0);
+  const boxType = String.fromCharCode(dv.getUint8(4), dv.getUint8(5), dv.getUint8(6), dv.getUint8(7));
+  if (boxType !== "sidx") return null;
+  const version = dv.getUint8(8);
+  const timescale = dv.getUint32(16);
+  if (!timescale) return null;
+
+  let pos = 20;
+  let firstOffset = 0;
+  if (version === 0) {
+    firstOffset = dv.getUint32(pos + 4);
+    pos += 8;
+  } else {
+    const hi = dv.getUint32(pos + 8);
+    const lo = dv.getUint32(pos + 12);
+    firstOffset = hi * 4294967296 + lo;
+    pos += 16;
+  }
+  if (pos + 4 > buf.byteLength) return null;
+  const refCount = dv.getUint16(pos + 2);
+  pos += 4;
+  if (!refCount || pos + refCount * 12 > buf.byteLength) return null;
+
+  const segments = [];
+  let offset = sidxFileOffset + boxSize + firstOffset;
+  for (let i = 0; i < refCount; i++) {
+    const w0 = dv.getUint32(pos);
+    const w1 = dv.getUint32(pos + 4);
+    pos += 12;
+    const refType = (w0 >>> 31) & 1;
+    const refSize = w0 & 0x7fffffff;
+    if (refType !== 0 || refSize <= 0) {
+      offset += refSize;
+      continue;
+    }
+    const duration = w1 / timescale;
+    if (duration > 0) {
+      segments.push({ offset, length: refSize, duration });
+    }
+    offset += refSize;
+  }
+  return segments.length ? segments : null;
+}
+
+function findSidxInHeader(buf) {
+  const dv = new DataView(buf);
+  let pos = 0;
+  while (pos + 8 <= buf.byteLength) {
+    const size = dv.getUint32(pos);
+    if (size < 8) break;
+    const type = String.fromCharCode(dv.getUint8(pos + 4), dv.getUint8(pos + 5), dv.getUint8(pos + 6), dv.getUint8(pos + 7));
+    if (type === "sidx") {
+      return {
+        initRange: { start: 0, end: pos - 1 },
+        indexRange: { start: pos, end: pos + size - 1 },
+      };
+    }
+    pos += size;
+  }
+  return null;
+}
+
+async function fetchRangeBuffer(streamUrl, ua, start, end) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const r = await fetch(streamUrl, {
+      headers: {
+        "User-Agent": ua || IOS_UA,
+        Range: `bytes=${start}-${end}`,
+        Accept: "*/*",
+      },
+      signal: ctrl.signal,
+    });
+    if (r.status !== 206 && r.status !== 200) return null;
+    return await r.arrayBuffer();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function buildHlsPlaylist(resolved, videoId, origin) {
+  let initRange = resolved.initRange;
+  let indexRange = resolved.indexRange;
+  let sidxBuf = null;
+
+  if (initRange && indexRange && indexRange.end > indexRange.start) {
+    sidxBuf = await fetchRangeBuffer(resolved.url, resolved.ua, indexRange.start, indexRange.end);
+  } else {
+    const headBuf = await fetchRangeBuffer(resolved.url, resolved.ua, 0, 8191);
+    if (!headBuf) return null;
+    const found = findSidxInHeader(headBuf);
+    if (!found) return null;
+    initRange = found.initRange;
+    indexRange = found.indexRange;
+    if (indexRange.end < headBuf.byteLength) {
+      sidxBuf = headBuf.slice(indexRange.start, indexRange.end + 1);
+    } else {
+      sidxBuf = await fetchRangeBuffer(resolved.url, resolved.ua, indexRange.start, indexRange.end);
+    }
+  }
+
+  if (!sidxBuf) return null;
+  const segments = parseSidxBox(sidxBuf, indexRange.start);
+  if (!segments || !segments.length) return null;
+
+  const maxDur = Math.max(1, Math.ceil(Math.max(...segments.map((s) => s.duration))));
+  const initLen = initRange.end - initRange.start + 1;
+  const segUrl = `${origin}/api/stream?id=${encodeURIComponent(videoId)}&prefer=mp4&seg=1`;
+
+  const lines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    `#EXT-X-TARGETDURATION:${maxDur}`,
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    "#EXT-X-INDEPENDENT-SEGMENTS",
+    `#EXT-X-MAP:URI="${segUrl}",BYTERANGE="${initLen}@${initRange.start}"`,
+  ];
+  for (const seg of segments) {
+    lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
+    lines.push(`#EXT-X-BYTERANGE:${seg.length}@${seg.offset}`);
+    lines.push(segUrl);
+  }
+  lines.push("#EXT-X-ENDLIST");
+
+  return {
+    m3u8: `${lines.join("\n")}\n`,
+    segmentCount: segments.length,
+  };
 }
 
 const INFLIGHT = new Map();
@@ -428,7 +587,7 @@ async function resolveAudioStream(videoId, preferMode, requestUrl, cookie = "", 
 async function doResolve(videoId, preferMode, requestUrl, cookie, bypassCache) {
   const cache = caches.default;
   const cacheKey = new Request(
-    `${new URL(requestUrl).origin}/__opus_stream_v5/${videoId}?prefer=${preferMode}`
+    `${new URL(requestUrl).origin}/__opus_stream_v6/${videoId}?prefer=${preferMode}`
   );
   let pinItag = 0;
   try {
@@ -504,19 +663,20 @@ export async function onRequestGet({ request }) {
   const videoId = (url.searchParams.get("id") || "").trim();
   const mode = url.searchParams.get("mode") || "audio";
   const pRaw = url.searchParams.get("prefer");
-  const preferMode = pRaw === "prog" ? "prog" : pRaw === "webm" ? "webm" : "mp4";
+  const preferMode = mode === "hls" ? "mp4" : (pRaw === "prog" ? "prog" : pRaw === "webm" ? "webm" : "mp4");
   const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
 
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return jsonResponse({ error: "Invalid video id" }, 400);
   }
 
+  const bypassCache = mode === "debug" || Boolean(url.searchParams.get("refresh"));
   const { resolved, attempts } = await resolveAudioStream(
     videoId,
     preferMode,
     request.url,
     cookie,
-    mode === "debug"
+    bypassCache
   );
 
   if (mode === "debug") {
@@ -529,6 +689,7 @@ export async function onRequestGet({ request }) {
         codec: resolved?.codec || null,
         itag: resolved?.itag || null,
         qualityLabel: resolved?.qualityLabel || null,
+        hasSidx: Boolean(resolved?.initRange && resolved?.indexRange),
         attempts,
       },
       resolved ? 200 : 502,
@@ -554,15 +715,61 @@ export async function onRequestGet({ request }) {
     });
   }
 
+  // Native Apple HLS v7 fMP4 VOD playlist for iOS Safari <audio>
+  if (mode === "hls") {
+    const cache = caches.default;
+    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v6/${videoId}`);
+    if (!bypassCache) {
+      try {
+        const cachedHls = await cache.match(hlsCacheKey);
+        if (cachedHls) return cachedHls;
+      } catch {}
+    }
+
+    let hls = await buildHlsPlaylist(resolved, videoId, url.origin);
+    if (!hls && !bypassCache) {
+      const fresh = await resolveAudioStream(videoId, "mp4", request.url, cookie, true);
+      if (fresh.resolved) {
+        hls = await buildHlsPlaylist(fresh.resolved, videoId, url.origin);
+      }
+    }
+    if (!hls) {
+      return jsonResponse({ error: "HLS index unavailable (non-fragmented MP4)" }, 404, {
+        "Cache-Control": "no-store",
+        "X-Opus-Hls": "unavailable",
+      });
+    }
+
+    const hlsHeaders = new Headers(CORS_HEADERS);
+    hlsHeaders.set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+    hlsHeaders.set("Cache-Control", "private, max-age=1200");
+    hlsHeaders.set(
+      "Access-Control-Expose-Headers",
+      "X-Opus-Quality, X-Opus-Source, X-Opus-Itag, X-Opus-Codec, X-Opus-Segments"
+    );
+    hlsHeaders.set("X-Opus-Quality", resolved.qualityLabel);
+    if (resolved.source) hlsHeaders.set("X-Opus-Source", resolved.source);
+    if (resolved.itag) hlsHeaders.set("X-Opus-Itag", String(resolved.itag));
+    if (resolved.codec) hlsHeaders.set("X-Opus-Codec", resolved.codec);
+    hlsHeaders.set("X-Opus-Segments", String(hls.segmentCount));
+
+    const hlsResp = new Response(hls.m3u8, { status: 200, headers: hlsHeaders });
+    try {
+      await cache.put(hlsCacheKey, hlsResp.clone());
+    } catch {}
+    return hlsResp;
+  }
+
   const rangeHeader = request.headers.get("Range");
   const CHUNK = 8 * 1024 * 1024;
 
+  // Never rewrite explicit bounded byte ranges (critical for HLS BYTERANGE & iOS AVFoundation);
+  // only cap open-ended `bytes=start-` requests to 8 MB chunks.
   let upstreamRange = rangeHeader;
   const m = rangeHeader && rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
-  if (m) {
+  if (m && m[2] === "") {
     const start = Number(m[1]);
-    const end = m[2] === "" ? Infinity : Number(m[2]);
-    if (end - start + 1 > CHUNK) upstreamRange = `bytes=${start}-${start + CHUNK - 1}`;
+    upstreamRange = `bytes=${start}-${start + CHUNK - 1}`;
   }
 
   const fetchStream = async (r, range) => {

@@ -1,13 +1,23 @@
-// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.0
-// - Pure single <audio playsinline> element attached to document.body (single-deck, zero audio-session conflicts)
-// - Plays verified AAC/MP4 immediately with HTTP Range streaming (never downloads full track upfront)
+// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.2
+// - Pure single <audio playsinline> element attached to document.body (zero crossfade, zero audio-session conflicts)
+// - On iOS Safari: uses native Apple HLS v7 fMP4 (.m3u8 via /api/stream?mode=hls) so DASH-fragmented
+//   YouTube itag 140 AAC-LC streams play natively with zero MEDIA_ERR_SRC_NOT_SUPPORTED (code4),
+//   instant startup, Lock Screen / AirPods controls, and background playback.
 // - Fast startup watchdog (8s) + mid-playback stall watchdog (12s) + silent-playback watchdog (5s)
-// - Ordered recovery: 1) refresh normal stream URL -> 2) controlled Blob fallback (<=25MB) -> 3) bounded skip
-// - Full Media Session API metadata, lock-screen artwork, scrubber, and AirPods/Bluetooth controls
+// - Ordered recovery: 0) iOS HLS<->direct MP4 fallback -> 1) refresh stream URL -> 2) controlled Blob fallback (<=25MB) -> 3) bounded skip
 
 export const IS_IOS =
   /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+const CAN_NATIVE_HLS = (() => {
+  try {
+    const a = document.createElement("audio");
+    return Boolean(a.canPlayType("application/vnd.apple.mpegurl"));
+  } catch {
+    return false;
+  }
+})();
 
 const STARTUP_TIMEOUT_MS = 8000;
 const STALL_TIMEOUT_MS = 12000;
@@ -33,11 +43,10 @@ export class OpusAudioEngine {
     this.consecutiveErrors = 0;
     this.retriedTrackId = null;
     this.blobTriedId = null;
-    this.progTriedId = null;
+    this.hlsFallbackTriedId = null;
     this.blobUrl = null;
     this.webmFallback = new Set();
-    this.iosUseProgressive = false;
-    this.progTriedId = null;
+    this.directMp4Fallback = new Set();
     this.metaDuration = null;
     this.endHandledFor = null;
     this.prefetchedId = null;
@@ -105,13 +114,23 @@ export class OpusAudioEngine {
     return known;
   }
 
+  usesHlsFor(track) {
+    return Boolean(IS_IOS && CAN_NATIVE_HLS && track && !track.isLocal && !this.directMp4Fallback.has(track.id));
+  }
+
   streamUrlFor(track) {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
-    const prefer = IS_IOS
-      ? (this.iosUseProgressive ? "prog" : "mp4")
-      : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=21`;
+    if (this.usesHlsFor(track)) {
+      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=22`;
+    }
+    const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=22`;
+  }
+
+  rawAudioUrlFor(track) {
+    const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=22`;
   }
 
   setBuffering(on) {
@@ -184,15 +203,16 @@ export class OpusAudioEngine {
     }
   }
 
-  // Controlled fallback only: downloads chunks up to MAX_BLOB_BYTES if progressive Range playback fails
+  // Controlled fallback only: downloads raw AAC chunks up to MAX_BLOB_BYTES if streaming fails
   async fetchAsBlobUrl(track, requestId) {
     const parts = [];
     let start = 0;
     let total = Infinity;
     let received = 0;
     let type = "audio/mp4";
+    const baseUrl = this.rawAudioUrlFor(track);
     while (start < total) {
-      const r = await fetch(`${this.streamUrlFor(track)}&blob=1`, {
+      const r = await fetch(`${baseUrl}&blob=1`, {
         headers: { Range: `bytes=${start}-` },
       });
       if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status}`);
@@ -215,9 +235,10 @@ export class OpusAudioEngine {
   }
 
   // Ordered recovery pipeline:
-  // 1. Refresh normal progressive AAC stream URL on the edge and retry immediately.
+  // 0. On iOS, if HLS failed (e.g. non-fragmented MP4 with no sidx), switch to direct MP4.
+  // 1. Refresh upstream AAC stream URL on the edge and retry immediately.
   // 2. Only if refreshed stream fails, use controlled Blob fallback (<=25MB).
-  // 3. Only after both fail, report diagnostic and skip (max 2 consecutive skips).
+  // 3. Only after all fail, report exact diagnostic and skip (max 2 consecutive skips).
   async recoverCurrent(reason) {
     if (this.errorRetrying) return;
     const track = this.currentTrack;
@@ -226,11 +247,10 @@ export class OpusAudioEngine {
     const still = () => requestId === this.playRequestId && this.currentTrack?.id === track.id;
     this.setBuffering(false);
 
-    // Step 0 (iOS): If DASH-fragmented itag 140 hit code4 (MEDIA_ERR_SRC_NOT_SUPPORTED),
-    // switch immediately to progressive non-fragmented MP4 (itag 18) and remember for this iOS session!
-    if (IS_IOS && !track.isLocal && !this.iosUseProgressive && this.progTriedId !== track.id && (this.lastMediaError === "code4" || reason === "error")) {
-      this.progTriedId = track.id;
-      this.iosUseProgressive = true;
+    // Step 0 (iOS): If HLS failed on a non-fragmented track, fall back to direct MP4
+    if (IS_IOS && CAN_NATIVE_HLS && !track.isLocal && this.usesHlsFor(track) && this.hlsFallbackTriedId !== track.id) {
+      this.hlsFallbackTriedId = track.id;
+      this.directMp4Fallback.add(track.id);
       this.errorRetrying = true;
       this.setBuffering(true);
       try {
@@ -239,7 +259,7 @@ export class OpusAudioEngine {
         target.pause();
         target.muted = false;
         target.volume = 1;
-        target.src = `${this.streamUrlFor(track)}&p=${Date.now()}`;
+        target.src = `${this.streamUrlFor(track)}&fb=${Date.now()}`;
         if (resumeAt > 1) {
           target.addEventListener("loadedmetadata", () => { try { target.currentTime = resumeAt; } catch {} }, { once: true });
         }
@@ -268,7 +288,7 @@ export class OpusAudioEngine {
           },
           body: JSON.stringify({
             id: track.id,
-            prefer: IS_IOS ? (this.iosUseProgressive ? "prog" : "mp4") : (this.webmFallback.has(track.id) ? "webm" : "mp4"),
+            prefer: IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4"),
             refresh: true,
           }),
         });
@@ -296,7 +316,7 @@ export class OpusAudioEngine {
       if (!still()) return;
     }
 
-    // Step 2: Controlled Blob fallback only if refreshed normal stream failed
+    // Step 2: Controlled Blob fallback only if refreshed stream failed
     if (!track.isLocal && this.blobTriedId !== track.id) {
       this.blobTriedId = track.id;
       this.errorRetrying = true;
@@ -330,21 +350,23 @@ export class OpusAudioEngine {
       if (!still()) return;
     }
 
-    // Step 3: Both recovery attempts failed -> concise diagnostic + bounded skip
+    // Step 3: All recovery attempts failed -> accurate diagnostic + bounded skip
     if (!still()) return;
     this.setBuffering(false);
     this.consecutiveErrors += 1;
     let why = "";
     try {
-      const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, {
-        headers: { Range: "bytes=0-1023" },
-      });
+      const checkUrl = this.usesHlsFor(track)
+        ? `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls`
+        : this.rawAudioUrlFor(track);
+      const r = await fetch(checkUrl, this.usesHlsFor(track) ? {} : { headers: { Range: "bytes=0-1023" } });
       if (!r.ok) {
-        why = `${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 80)}`;
+        why = `${((await r.json().catch(() => null))?.error || `HTTP ${r.status}`).slice(0, 80)}`;
       } else {
         const itag = r.headers.get("X-Opus-Itag") || "?";
         const codec = r.headers.get("X-Opus-Codec") || "?";
-        why = `${r.status} itag${itag}/${codec}`;
+        const segs = r.headers.get("X-Opus-Segments");
+        why = segs ? `hls ${r.status} itag${itag}/${codec} (${segs}s)` : `${r.status} itag${itag}/${codec}`;
       }
     } catch {
       why = "network error";
@@ -444,6 +466,7 @@ export class OpusAudioEngine {
     this.setBuffering(true);
     this.endHandledFor = null;
     this.blobTriedId = null;
+    this.hlsFallbackTriedId = null;
     this.revokeBlob();
     this.retriedTrackId = null;
     this.prefetchedId = null;
@@ -456,7 +479,7 @@ export class OpusAudioEngine {
       const tid = activeTrack.id;
       setTimeout(() => {
         if (this.currentTrack?.id !== tid) return;
-        fetch(`/api/stream?id=${encodeURIComponent(tid)}&mode=meta&prefer=${IS_IOS && this.iosUseProgressive ? 'prog' : 'mp4'}`)
+        fetch(`/api/stream?id=${encodeURIComponent(tid)}&mode=meta&prefer=mp4`)
           .then((r) => (r.ok ? r.json() : null))
           .then((m) => {
             if (m?.qualityLabel && this.currentTrack?.id === tid) {
@@ -646,7 +669,10 @@ export class OpusAudioEngine {
   prewarmNextTrack(nextTrack) {
     if (!nextTrack || nextTrack.isLocal || this.prefetchedId === nextTrack.id) return;
     this.prefetchedId = nextTrack.id;
-    fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=${IS_IOS && this.iosUseProgressive ? 'prog' : 'mp4'}`).catch(() => {});
+    const url = this.usesHlsFor(nextTrack)
+      ? `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=22`
+      : `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=mp4`;
+    fetch(url).catch(() => {});
   }
 
   setSleepTimer(minutes) {
