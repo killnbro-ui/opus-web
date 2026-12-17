@@ -1,4 +1,4 @@
-// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.3
+// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.4
 // - Pure single <audio playsinline> element attached to document.body (zero crossfade, zero audio-session conflicts)
 // - On iOS Safari: uses native Apple HLS v7 fMP4 (.m3u8 via /api/stream?mode=hls) so DASH-fragmented
 //   YouTube itag 140 AAC-LC streams play natively with zero MEDIA_ERR_SRC_NOT_SUPPORTED (code4),
@@ -122,15 +122,15 @@ export class OpusAudioEngine {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
     if (this.usesHlsFor(track)) {
-      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=23`;
+      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=24`;
     }
     const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=23`;
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=24`;
   }
 
   rawAudioUrlFor(track) {
     const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=23`;
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=24`;
   }
 
   setBuffering(on) {
@@ -671,10 +671,21 @@ export class OpusAudioEngine {
   prewarmNextTrack(nextTrack) {
     if (!nextTrack || nextTrack.isLocal || this.prefetchedId === nextTrack.id) return;
     this.prefetchedId = nextTrack.id;
-    const url = this.usesHlsFor(nextTrack)
-      ? `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=23`
-      : `/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=mp4`;
-    fetch(url).catch(() => {});
+    const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
+    fetch("/api/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
+      },
+      body: JSON.stringify({ id: nextTrack.id, prefer: "mp4" }),
+    })
+      .then(() => {
+        if (this.usesHlsFor(nextTrack)) {
+          fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=24`).catch(() => {});
+        }
+      })
+      .catch(() => {});
   }
 
   setSleepTimer(minutes) {

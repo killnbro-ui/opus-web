@@ -1,4 +1,4 @@
-const CACHE_NAME = "opus-web-shell-v14";
+const CACHE_NAME = "opus-web-shell-v15";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();

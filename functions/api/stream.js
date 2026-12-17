@@ -2,44 +2,80 @@ import {
   CORS_HEADERS,
   IOS_UA,
   VR_UA,
-  TV_UA,
   WEB_REMIX_UA,
   buildYtmAuthHeaders,
   jsonResponse,
 } from "./_innertube.js";
 
-// Multi-client zero-cost audio extractor + verified HTTP Range (206 Partial Content) proxy
-// + Native Apple HLS v7 fMP4 (.m3u8 via ISO-BMFF sidx parsing) for iOS Safari <audio>.
-// Priority: ANDROID_VR (no PO-token needed) -> TVHTML5_EMBED -> IOS -> WEB_EMBEDDED -> Piped -> Invidious.
-// Strictly validates stereo AAC-LC / HE-AAC (mp4a.40.2 / mp4a.40.5, itags 140/141/139) for iOS Safari.
+// Multi-client zero-cost audio extractor + verified HTTP Range proxy
+// + Native Apple HLS v7 fMP4 (.m3u8 via ISO-BMFF sidx parsing + unique 200 OK segment URLs).
+// Late-2026 InnerTube client order (matching yt-dlp 2026.10+):
+//   VISIONOS (token-free, full-length) -> TV_SAMSUNG -> WEB_EMBEDDED (Safari UA) -> ANDROID_VR -> IOS -> Piped -> Invidious.
+
+const VISIONOS_UA =
+  "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU OS 26_5 like Mac OS X)";
+const TV_SAMSUNG_UA =
+  "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36";
+const SAFARI_MAC_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 
 const CLIENTS = [
   {
-    tag: "ANDROID_VR",
-    ua: VR_UA,
-    clientId: "28",
-    clientVer: "1.65.10",
+    tag: "VISIONOS",
+    ua: VISIONOS_UA,
+    clientId: "101",
+    clientVer: "1.02",
     buildClient: () => ({
-      clientName: "ANDROID_VR",
-      clientVersion: "1.65.10",
-      deviceMake: "Oculus",
-      deviceModel: "Quest 3",
-      osName: "Android",
-      osVersion: "12L",
-      androidSdkVersion: 32,
+      clientName: "VISIONOS",
+      clientVersion: "1.02",
+      deviceMake: "Apple",
+      deviceModel: "RealityDevice14,1",
+      osName: "visionOS",
+      osVersion: "26.5.23O471",
       hl: "en",
       gl: "US",
     }),
   },
   {
-    tag: "TVHTML5_EMBED",
-    ua: TV_UA,
-    clientId: "85",
-    clientVer: "2.0",
-    thirdPartyEmbed: true,
+    tag: "TV_SAMSUNG",
+    ua: TV_SAMSUNG_UA,
+    clientId: "7",
+    clientVer: "5.20260707",
+    sendAuth: true,
     buildClient: () => ({
-      clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-      clientVersion: "2.0",
+      clientName: "TVHTML5",
+      clientVersion: "5.20260707",
+      hl: "en",
+      gl: "US",
+    }),
+  },
+  {
+    tag: "WEB_EMBEDDED",
+    ua: SAFARI_MAC_UA,
+    clientId: "56",
+    clientVer: "1.20260708.01.00",
+    thirdPartyEmbed: true,
+    sendAuth: true,
+    buildClient: () => ({
+      clientName: "WEB_EMBEDDED_PLAYER",
+      clientVersion: "1.20260708.01.00",
+      hl: "en",
+      gl: "US",
+    }),
+  },
+  {
+    tag: "ANDROID_VR",
+    ua: VR_UA,
+    clientId: "28",
+    clientVer: "1.71.26",
+    buildClient: () => ({
+      clientName: "ANDROID_VR",
+      clientVersion: "1.71.26",
+      deviceMake: "Oculus",
+      deviceModel: "Quest 3",
+      osName: "Android",
+      osVersion: "12L",
+      androidSdkVersion: 32,
       hl: "en",
       gl: "US",
     }),
@@ -56,19 +92,6 @@ const CLIENTS = [
       deviceModel: "iPhone16,2",
       osName: "iPhone",
       osVersion: "18.3.2.22D82",
-      hl: "en",
-      gl: "US",
-    }),
-  },
-  {
-    tag: "WEB_EMBEDDED",
-    ua: WEB_REMIX_UA,
-    clientId: "56",
-    clientVer: "1.20250303.01.00",
-    thirdPartyEmbed: true,
-    buildClient: () => ({
-      clientName: "WEB_EMBEDDED_PLAYER",
-      clientVersion: "1.20250303.01.00",
       hl: "en",
       gl: "US",
     }),
@@ -176,10 +199,10 @@ function raceFirst(tasks) {
 async function probeStreamUrl(streamUrl, ua) {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const timer = setTimeout(() => ctrl.abort(), 3500);
     const resp = await fetch(streamUrl, {
       headers: {
-        "User-Agent": ua || IOS_UA,
+        "User-Agent": ua || VISIONOS_UA,
         Range: "bytes=0-1",
         Accept: "*/*",
       },
@@ -204,10 +227,10 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
       "User-Agent": spec.ua,
       "X-YouTube-Client-Name": spec.clientId,
       "X-YouTube-Client-Version": spec.clientVer,
-      ...(spec.thirdPartyEmbed ? authHeaders : {}),
+      ...(spec.sendAuth ? authHeaders : {}),
     };
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
+    const timeout = setTimeout(() => controller.abort(), 5000);
     let resp;
     try {
       resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
@@ -228,6 +251,7 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
       return null;
     }
 
+    const hlsManifestUrl = data?.streamingData?.hlsManifestUrl || null;
     let best = null;
     let bestScore = -1;
     if (preferMode === "prog") {
@@ -242,39 +266,66 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
         const sc = scoreFormat(f, preferMp4, pinItag);
         if (sc > bestScore) { bestScore = sc; best = f; }
       }
+      // If no adaptive audio URL (e.g. formats-only client), fall back to progressive MP4 with AAC
+      if (!best) {
+        const progFormats = (data?.streamingData?.formats || []).filter(
+          (f) => f.url && String(f.mimeType || "").toLowerCase().includes("mp4")
+        );
+        best = progFormats.find((f) => Number(f.itag) === 18) || progFormats[0] || null;
+      }
     }
-    if (!best?.url) {
+
+    if (!best?.url && !hlsManifestUrl) {
       attempts.push(`${spec.tag}: no_${preferMode}_audio`);
       return null;
     }
 
-    const probe = await probeStreamUrl(best.url, spec.ua);
-    if (!probe.ok) {
+    if (best?.url) {
+      const probe = await probeStreamUrl(best.url, spec.ua);
+      if (probe.ok) {
+        const cleanMime = (best.mimeType || "audio/mp4").split(";")[0].trim();
+        const codec = extractCodec(best.mimeType) || "mp4a.40.2";
+        const kbps = Math.round((best.averageBitrate || best.bitrate || 128000) / 1000);
+        const labelCodec = codec.startsWith("mp4a")
+          ? `AAC · ${Math.min(kbps, 320)} kbps`
+          : `Opus · ${Math.min(kbps, 320)} kbps`;
+        attempts.push(`${spec.tag}: ok_${probe.status}(itag${best.itag || 0}/${codec})`);
+        return {
+          url: best.url,
+          hlsManifestUrl,
+          mimeType: cleanMime,
+          codec,
+          itag: Number(best.itag) || 0,
+          ua: spec.ua,
+          source: spec.tag,
+          qualityLabel: labelCodec,
+          durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
+          initRange: parseRangeObj(best.initRange),
+          indexRange: parseRangeObj(best.indexRange),
+        };
+      }
       attempts.push(`${spec.tag}: probe_${probe.status}`);
-      return null;
+      if (!hlsManifestUrl) return null;
     }
 
-    const cleanMime = (best.mimeType || (preferMode === "prog" ? "video/mp4" : "audio/mp4")).split(";")[0].trim();
-    const codec = extractCodec(best.mimeType) || "mp4a.40.2";
-    const kbps = Math.round((best.averageBitrate || best.bitrate || 128000) / 1000);
-    const labelCodec = preferMode === "prog"
-      ? "AAC · Progressive"
-      : codec.startsWith("mp4a")
-      ? `AAC · ${Math.min(kbps, 320)} kbps`
-      : `Opus · ${Math.min(kbps, 320)} kbps`;
-    attempts.push(`${spec.tag}: ok_${probe.status}(itag${best.itag || 0}/${codec})`);
-    return {
-      url: best.url,
-      mimeType: cleanMime,
-      codec,
-      itag: Number(best.itag) || 0,
-      ua: spec.ua,
-      source: spec.tag,
-      qualityLabel: labelCodec,
-      durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
-      initRange: parseRangeObj(best.initRange),
-      indexRange: parseRangeObj(best.indexRange),
-    };
+    // Native Apple HLS manifest fallback (e.g. VISIONOS hlsManifestUrl)
+    if (hlsManifestUrl) {
+      attempts.push(`${spec.tag}: hls_manifest`);
+      return {
+        url: null,
+        hlsManifestUrl,
+        mimeType: "application/vnd.apple.mpegurl",
+        codec: "mp4a.40.2",
+        itag: 140,
+        ua: spec.ua,
+        source: `${spec.tag}_HLS`,
+        qualityLabel: "AAC · HLS",
+        durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
+        initRange: null,
+        indexRange: null,
+      };
+    }
+    return null;
   } catch (e) {
     attempts.push(`${spec.tag}: ${e?.name === "AbortError" ? "timeout" : "exc"}`);
     return null;
@@ -288,7 +339,7 @@ async function resolveWithInnerTube(videoId, preferMode, cookie, attempts, pinIt
   }
   return raceFirst(
     CLIENTS.map(async (spec, i) => {
-      if (i > 0) await sleep(i * 300);
+      if (i > 0) await sleep(i * 250);
       return resolveWithClient(spec, videoId, preferMode, authHeaders, attempts, pinItag);
     })
   );
@@ -337,6 +388,7 @@ async function tryPiped(base, videoId, preferMode, attempts) {
     attempts.push(`piped(${host}): ok_${probe.status}(itag${pick.itag || 0}/${codec})`);
     return {
       url: pick.url,
+      hlsManifestUrl: data.hls || null,
       mimeType: cleanMime,
       codec,
       itag: Number(pick.itag) || 0,
@@ -408,6 +460,7 @@ async function tryInvidious(base, videoId, preferMode, attempts) {
     attempts.push(`inv(${host}): ok_${probe.status}(itag${pick.itag || 0}/${codec})`);
     return {
       url: finalUrl,
+      hlsManifestUrl: data.hlsUrl || null,
       mimeType: cleanMime,
       codec,
       itag: Number(pick.itag) || 0,
@@ -432,7 +485,7 @@ function resolveWithFallbacks(videoId, preferMode, attempts) {
 }
 
 // ISO/IEC 14496-12 §8.16.3 Segment Index Box (sidx) parser for wrapping YouTube DASH fMP4
-// (itag 140) into an RFC 8216 Apple HLS v7 VOD playlist (#EXT-X-MAP + #EXT-X-BYTERANGE).
+// (itag 140) into an RFC 8216 Apple HLS v7 VOD playlist with unique 200 OK segment URLs.
 export function parseSidxBox(buf, sidxFileOffset) {
   if (!buf || buf.byteLength < 32) return null;
   const dv = new DataView(buf);
@@ -504,7 +557,7 @@ async function fetchRangeBuffer(streamUrl, ua, start, end) {
   try {
     const r = await fetch(streamUrl, {
       headers: {
-        "User-Agent": ua || IOS_UA,
+        "User-Agent": ua || VISIONOS_UA,
         Range: `bytes=${start}-${end}`,
         Accept: "*/*",
       },
@@ -519,54 +572,94 @@ async function fetchRangeBuffer(streamUrl, ua, start, end) {
   }
 }
 
-async function buildHlsPlaylist(resolved, videoId, origin) {
-  let initRange = resolved.initRange;
-  let indexRange = resolved.indexRange;
-  let sidxBuf = null;
+async function fetchUpstreamHlsAudioPlaylist(hlsManifestUrl, ua) {
+  if (!hlsManifestUrl) return null;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    let masterResp;
+    try {
+      masterResp = await fetch(hlsManifestUrl, { headers: { "User-Agent": ua || VISIONOS_UA }, signal: ctrl.signal });
+    } finally { clearTimeout(timer); }
+    if (!masterResp.ok) return null;
+    const masterText = await masterResp.text();
+    if (masterText.includes("#EXTINF:")) {
+      const segs = (masterText.match(/#EXTINF:/g) || []).length;
+      return { m3u8: masterText, segmentCount: segs };
+    }
+    // Pick highest-bitrate audio-only AAC playlist from master manifest
+    const audioMatches = [...masterText.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\n]*URI="([^"]+)"/g)];
+    let targetUri = audioMatches.find((m) => /mp4a|aac|234|233/i.test(m[0]))?.[1] || audioMatches[0]?.[1];
+    if (!targetUri) {
+      const lines = masterText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      targetUri = lines.find((l) => /^https?:\/\//i.test(l));
+    }
+    if (!targetUri) return null;
+    const plResp = await fetch(targetUri, { headers: { "User-Agent": ua || VISIONOS_UA } });
+    if (!plResp.ok) return null;
+    const plText = await plResp.text();
+    if (!plText.includes("#EXTINF:")) return null;
+    const segs = (plText.match(/#EXTINF:/g) || []).length;
+    return { m3u8: plText, segmentCount: segs };
+  } catch {
+    return null;
+  }
+}
 
-  if (initRange && indexRange && indexRange.end > indexRange.start) {
-    sidxBuf = await fetchRangeBuffer(resolved.url, resolved.ua, indexRange.start, indexRange.end);
-  } else {
-    const headBuf = await fetchRangeBuffer(resolved.url, resolved.ua, 0, 8191);
-    if (!headBuf) return null;
-    const found = findSidxInHeader(headBuf);
-    if (!found) return null;
-    initRange = found.initRange;
-    indexRange = found.indexRange;
-    if (indexRange.end < headBuf.byteLength) {
-      sidxBuf = headBuf.slice(indexRange.start, indexRange.end + 1);
-    } else {
+async function buildHlsPlaylist(resolved, videoId, origin) {
+  if (resolved.url) {
+    let initRange = resolved.initRange;
+    let indexRange = resolved.indexRange;
+    let sidxBuf = null;
+
+    if (initRange && indexRange && indexRange.end > indexRange.start) {
       sidxBuf = await fetchRangeBuffer(resolved.url, resolved.ua, indexRange.start, indexRange.end);
+    } else {
+      const headBuf = await fetchRangeBuffer(resolved.url, resolved.ua, 0, 8191);
+      if (headBuf) {
+        const found = findSidxInHeader(headBuf);
+        if (found) {
+          initRange = found.initRange;
+          indexRange = found.indexRange;
+          if (indexRange.end < headBuf.byteLength) {
+            sidxBuf = headBuf.slice(indexRange.start, indexRange.end + 1);
+          } else {
+            sidxBuf = await fetchRangeBuffer(resolved.url, resolved.ua, indexRange.start, indexRange.end);
+          }
+        }
+      }
+    }
+
+    if (sidxBuf) {
+      const segments = parseSidxBox(sidxBuf, indexRange.start);
+      if (segments && segments.length) {
+        const maxDur = Math.max(1, Math.ceil(Math.max(...segments.map((s) => s.duration))));
+        const baseSegUrl = `${origin}/api/stream?id=${encodeURIComponent(videoId)}&prefer=mp4`;
+        const lines = [
+          "#EXTM3U",
+          "#EXT-X-VERSION:7",
+          `#EXT-X-TARGETDURATION:${maxDur}`,
+          "#EXT-X-MEDIA-SEQUENCE:0",
+          "#EXT-X-PLAYLIST-TYPE:VOD",
+          "#EXT-X-INDEPENDENT-SEGMENTS",
+          `#EXT-X-MAP:URI="${baseSegUrl}&r=${initRange.start}-${initRange.end}"`,
+        ];
+        for (const seg of segments) {
+          const segEnd = seg.offset + seg.length - 1;
+          lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
+          lines.push(`${baseSegUrl}&r=${seg.offset}-${segEnd}`);
+        }
+        lines.push("#EXT-X-ENDLIST");
+        return { m3u8: `${lines.join("\n")}\n`, segmentCount: segments.length };
+      }
     }
   }
 
-  if (!sidxBuf) return null;
-  const segments = parseSidxBox(sidxBuf, indexRange.start);
-  if (!segments || !segments.length) return null;
-
-  const maxDur = Math.max(1, Math.ceil(Math.max(...segments.map((s) => s.duration))));
-  const baseSegUrl = `${origin}/api/stream?id=${encodeURIComponent(videoId)}&prefer=mp4`;
-
-  const lines = [
-    "#EXTM3U",
-    "#EXT-X-VERSION:7",
-    `#EXT-X-TARGETDURATION:${maxDur}`,
-    "#EXT-X-MEDIA-SEQUENCE:0",
-    "#EXT-X-PLAYLIST-TYPE:VOD",
-    "#EXT-X-INDEPENDENT-SEGMENTS",
-    `#EXT-X-MAP:URI="${baseSegUrl}&r=${initRange.start}-${initRange.end}"`,
-  ];
-  for (const seg of segments) {
-    const segEnd = seg.offset + seg.length - 1;
-    lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
-    lines.push(`${baseSegUrl}&r=${seg.offset}-${segEnd}`);
+  // Fallback to native YouTube HLS manifest if provided by VISIONOS / IOS
+  if (resolved.hlsManifestUrl) {
+    return fetchUpstreamHlsAudioPlaylist(resolved.hlsManifestUrl, resolved.ua);
   }
-  lines.push("#EXT-X-ENDLIST");
-
-  return {
-    m3u8: `${lines.join("\n")}\n`,
-    segmentCount: segments.length,
-  };
+  return null;
 }
 
 const INFLIGHT = new Map();
@@ -586,7 +679,7 @@ async function resolveAudioStream(videoId, preferMode, requestUrl, cookie = "", 
 async function doResolve(videoId, preferMode, requestUrl, cookie, bypassCache) {
   const cache = caches.default;
   const cacheKey = new Request(
-    `${new URL(requestUrl).origin}/__opus_stream_v6/${videoId}?prefer=${preferMode}`
+    `${new URL(requestUrl).origin}/__opus_stream_v7/${videoId}?prefer=${preferMode}`
   );
   let pinItag = 0;
   try {
@@ -637,7 +730,7 @@ export async function onRequestPost({ request }) {
     Boolean(body.refresh)
   );
   if (!resolved) {
-    return jsonResponse({ ok: false, error: "Unable to resolve AAC audio stream", attempts }, 502, {
+    return jsonResponse({ ok: false, error: `No AAC stream (${attempts.slice(0, 4).join(", ")})`, attempts }, 502, {
       "Cache-Control": "no-store",
     });
   }
@@ -689,6 +782,7 @@ export async function onRequestGet({ request }) {
         itag: resolved?.itag || null,
         qualityLabel: resolved?.qualityLabel || null,
         hasSidx: Boolean(resolved?.initRange && resolved?.indexRange),
+        hasHlsManifest: Boolean(resolved?.hlsManifestUrl),
         attempts,
       },
       resolved ? 200 : 502,
@@ -697,7 +791,7 @@ export async function onRequestGet({ request }) {
   }
 
   if (!resolved) {
-    return jsonResponse({ error: "Unable to resolve AAC audio stream", attempts }, 502, {
+    return jsonResponse({ error: `No AAC stream (${attempts.slice(0, 4).join(", ")})`, attempts }, 502, {
       "Cache-Control": "no-store",
     });
   }
@@ -717,7 +811,7 @@ export async function onRequestGet({ request }) {
   // Native Apple HLS v7 fMP4 VOD playlist for iOS Safari <audio>
   if (mode === "hls") {
     const cache = caches.default;
-    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v7/${videoId}`);
+    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v8/${videoId}`);
     if (!bypassCache) {
       try {
         const cachedHls = await cache.match(hlsCacheKey);
@@ -757,6 +851,10 @@ export async function onRequestGet({ request }) {
       await cache.put(hlsCacheKey, hlsResp.clone());
     } catch {}
     return hlsResp;
+  }
+
+  if (!resolved.url) {
+    return jsonResponse({ error: "Direct MP4 unavailable (use HLS mode)" }, 502, { "Cache-Control": "no-store" });
   }
 
   const segRangeParam = (url.searchParams.get("r") || "").trim();
@@ -811,7 +909,7 @@ export async function onRequestGet({ request }) {
     }
     if (upstream || attempt === 1) break;
     const freshRes = await resolveAudioStream(videoId, preferMode, request.url, cookie, true);
-    if (!freshRes.resolved) {
+    if (!freshRes.resolved || !freshRes.resolved.url) {
       return jsonResponse(
         {
           error: `Stream refresh failed (${lastError}) ${freshRes.attempts.slice(0, 4).join(" | ")}`,
