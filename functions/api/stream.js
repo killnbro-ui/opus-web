@@ -482,7 +482,7 @@ export async function onRequestGet({ request }) {
     if (end - start + 1 > CHUNK) upstreamRange = `bytes=${start}-${start + CHUNK - 1}`;
   }
 
-  const fetchStream = async (r) => {
+  const fetchStream = async (r, range) => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
@@ -490,7 +490,7 @@ export async function onRequestGet({ request }) {
         headers: {
           "User-Agent": r.ua,
           Accept: "*/*",
-          ...(upstreamRange ? { Range: upstreamRange } : {}),
+          ...(range ? { Range: range } : {}),
         },
         signal: controller.signal,
       });
@@ -498,29 +498,27 @@ export async function onRequestGet({ request }) {
       clearTimeout(timeout);
     }
   };
+  const isBad = (u) => !u || [403, 404, 410, 429].includes(u.status) || u.status >= 500;
 
   let activeResolved = resolved;
   let upstream = null;
   let lastError = "Upstream stream unavailable";
-  // Try the cached URL first; on 403/410/5xx/timeout re-resolve once and retry.
+  const note = (u, err) => {
+    lastError = u ? `Upstream HTTP ${u.status}` : err?.name === "AbortError" ? "Upstream stream timed out" : "Upstream stream unavailable";
+  };
+  // Order: bounded chunk -> client's original range on the same URL -> re-resolve and retry both.
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      upstream = await fetchStream(activeResolved);
-    } catch (error) {
-      upstream = null;
-      lastError = error?.name === "AbortError" ? "Upstream stream timed out" : "Upstream stream unavailable";
+    const ranges = upstreamRange !== rangeHeader ? [upstreamRange, rangeHeader] : [upstreamRange];
+    for (const range of ranges) {
+      let u = null;
+      try { u = await fetchStream(activeResolved, range); } catch (e) { note(null, e); }
+      if (u && !isBad(u)) { upstream = u; break; }
+      if (u) { note(u); try { await u.body?.cancel(); } catch {} }
     }
-    const retryable = !upstream || [403, 404, 410, 429].includes(upstream.status) || upstream.status >= 500;
-    if (!retryable) break;
-    if (upstream) {
-      lastError = `Upstream HTTP ${upstream.status}`;
-      try { await upstream.body?.cancel(); } catch {}
-      upstream = null;
-    }
-    if (attempt === 1) break;
+    if (upstream || attempt === 1) break;
     const freshRes = await resolveAudioStream(videoId, preferMp4, request.url, cookie, true);
     if (!freshRes.resolved) {
-      return jsonResponse({ error: "Stream refresh failed", attempts: freshRes.attempts }, 502, {
+      return jsonResponse({ error: `Stream refresh failed (${lastError}) ${freshRes.attempts.slice(0, 4).join(" | ")}`, attempts: freshRes.attempts }, 502, {
         "Cache-Control": "no-store",
       });
     }

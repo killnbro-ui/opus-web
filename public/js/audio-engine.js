@@ -247,7 +247,13 @@ export class OpusAudioEngine {
       this.onToast("Stream unavailable — trying next track");
       setTimeout(() => { if (still()) this.playNext(); }, 500);
     } else {
-      this.onToast("This stream is unavailable. Try another track or reconnect YouTube Music in Settings.");
+      let why = "";
+      try {
+        const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, { headers: { Range: "bytes=0-1" } });
+        if (!r.ok) why = ` (${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 90)})`;
+        else why = " (server OK; browser could not play it)";
+      } catch { why = " (network error)"; }
+      this.onToast(`This stream is unavailable${why}`);
     }
     this.emit();
   }
