@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Opus — Music</title>
+
+  <!-- iOS PWA / Fullscreen Web App Meta -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Opus" />
+  <meta name="theme-color" content="#0A0A0E" id="themeColorMeta" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="manifest" href="/manifest.json" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div id="ambientGlow" class="ambient-glow"></div>
+
+  <div id="appShell" class="app-shell">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <button id="brandBtn" class="brand-pill glass" aria-label="Opus Home">
+        <img id="brandMark" src="/icons/opus-mark-white.png" alt="Opus" />
+      </button>
+      <h1 id="pageTitle" class="page-title">Opus</h1>
+      <div class="top-actions">
+        <button id="topSleepBtn" class="icon-pill glass" title="Sleep Timer" aria-label="Sleep Timer">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button id="topLikedBtn" class="icon-pill glass" title="Liked Songs" aria-label="Liked Songs">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Viewport -->
+    <main id="mainView" class="main-view"></main>
+
+    <!-- Floating Mini Player -->
+    <div id="miniPlayer" class="mini-player glass hidden" role="button" tabindex="0">
+      <img id="miniThumb" class="mini-thumb" src="/icons/icon-192.png" alt="" />
+      <div class="mini-meta">
+        <div id="miniTitle" class="mini-title">Not Playing</div>
+        <div id="miniArtist" class="mini-artist">Tap any track to start</div>
+      </div>
+      <div class="mini-controls">
+        <button id="miniPlayBtn" class="mini-btn" aria-label="Play or Pause"></button>
+        <button id="miniNextBtn" class="mini-btn" aria-label="Next Track">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+        </button>
+      </div>
+      <div class="mini-progress-track"><div id="miniProgressFill" class="mini-progress-fill"></div></div>
+    </div>
+
+    <!-- Floating Liquid Glass Bottom Navigation (Matches Opus Android v1.2) -->
+    <nav class="bottom-nav-wrap" aria-label="Primary Navigation">
+      <div class="nav-pill glass">
+        <div id="navSlider" class="nav-slider"></div>
+        <button class="nav-item active" data-tab="home">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="nav-item" data-tab="library">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-1 9h-4v4h-2v-4H9V9h4V5h2v4h4v2z"/></svg>
+          <span>Library</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84a.484.484 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.37 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
+          <span>Settings</span>
+        </button>
+      </div>
+      <button id="searchFab" class="search-fab glass" data-tab="search" aria-label="Search">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Full-Screen Now Playing Sheet -->
+  <section id="nowPlayingSheet" class="np-sheet hidden" aria-hidden="true">
+    <div id="npBackdrop" class="np-backdrop"></div>
+    <div class="np-backdrop-scrim"></div>
+    <div class="np-inner">
+      <div class="np-header">
+        <button id="npCloseBtn" class="np-handle-btn" aria-label="Close Player">
+          <span class="np-handle"></span>
+        </button>
+        <div class="np-mode-tabs glass">
+          <button class="np-tab active" data-np-tab="player">Player</button>
+          <button class="np-tab" data-np-tab="lyrics">Lyrics</button>
+          <button class="np-tab" data-np-tab="queue">Up Next</button>
+        </div>
+        <button id="npStyleCycleBtn" class="icon-pill glass small" title="Switch Player Style" aria-label="Switch Player Style">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        </button>
+      </div>
+
+      <!-- Player Tab -->
+      <div id="npPlayerPane" class="np-pane active">
+        <div class="np-art-wrap">
+          <img id="npArt" class="np-art" src="/icons/icon-512.png" alt="" />
+        </div>
+
+        <div class="np-info-block">
+          <div class="np-title-row">
+            <div id="npTitle" class="np-title">Not Playing</div>
+            <div class="np-inline-actions">
+              <button id="npLikeBtn" class="np-icon-btn" aria-label="Like">
+                <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              </button>
+              <button id="npAddPlBtn" class="np-icon-btn" aria-label="Add to Playlist">
+                <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </button>
+            </div>
+          </div>
+          <div id="npArtist" class="np-artist">Unknown Artist</div>
+          <button id="npInlineLyric" class="np-inline-lyric">Tap for lyrics</button>
+        </div>
+
+        <div class="np-seek-block">
+          <input id="npSeek" class="np-seek" type="range" min="0" max="100" value="0" step="0.2" aria-label="Seek" />
+          <div class="np-time-row">
+            <span id="npPos">0:00</span>
+            <span id="npQuality" class="np-quality">AAC · 128 kbps</span>
+            <span id="npRem">-0:00</span>
+          </div>
+        </div>
+
+        <div class="np-transport">
+          <button id="npPrevBtn" class="np-tbtn" aria-label="Previous">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+          </button>
+          <button id="npPlayBtn" class="np-play-btn" aria-label="Play or Pause"></button>
+          <button id="npNextBtn" class="np-tbtn" aria-label="Next">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+          </button>
+        </div>
+
+        <div class="np-bottom-dock">
+          <button id="npLyricsQuickBtn" class="np-dock-btn" aria-label="Lyrics">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <div class="np-center-pill glass">
+            <button id="npShuffleBtn" class="np-pill-btn" aria-label="Shuffle">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+            </button>
+            <button id="npRepeatBtn" class="np-pill-btn" aria-label="Repeat">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+            </button>
+          </div>
+          <button id="npQueueQuickBtn" class="np-dock-btn" aria-label="Up Next">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Gliding Lyrics Tab -->
+      <div id="npLyricsPane" class="np-pane">
+        <div class="lyrics-toolbar">
+          <div class="sync-pill glass">
+            <button id="syncMinusBtn">-0.5s</button>
+            <button id="syncResetBtn" class="sync-label">Sync</button>
+            <button id="syncPlusBtn">+0.5s</button>
+          </div>
+        </div>
+        <div id="lyricsContainer" class="lyrics-container"></div>
+      </div>
+
+      <!-- Up Next Queue Tab -->
+      <div id="npQueuePane" class="np-pane">
+        <div id="queueList" class="queue-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Modal / Sheet Dialog -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div id="modalCard" class="modal-card glass"></div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Hidden Local Audio Picker -->
+  <input id="localAudioInput" type="file" accept="audio/*" multiple hidden />
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

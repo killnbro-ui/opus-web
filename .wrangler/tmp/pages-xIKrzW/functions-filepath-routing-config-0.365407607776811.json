@@ -1,0 +1,85 @@
+{
+  "routes": [
+    {
+      "routePath": "/api/home",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/home.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/home",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/home.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/lyrics",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/lyrics.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/lyrics",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/lyrics.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/next",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/next.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/next",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/next.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/search",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/search.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/search",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/search.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/stream",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/stream.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/stream",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/stream.js:onRequestOptions"
+      ]
+    }
+  ],
+  "baseURL": "/"
+}
