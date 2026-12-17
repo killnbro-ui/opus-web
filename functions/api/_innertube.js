@@ -1,28 +1,32 @@
-// Shared YouTube Music InnerTube helpers for Cloudflare Pages Functions (Zero-Cost Edge)
+// Shared YouTube Music InnerTube + Auth helpers for Cloudflare Pages Functions (Zero-Cost Edge)
 
 export const IOS_UA =
   "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 export const VR_UA =
-  "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+  "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 export const TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 export const WEB_REMIX_UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
 
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Range, X-YTM-Cookie",
+  "Access-Control-Allow-Headers": "Content-Type, Range, X-YTM-Cookie, X-YT-Token",
 };
 
 export function jsonResponse(data, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
-      ...extraHeaders,
-    },
+  const h = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    ...CORS_HEADERS,
   });
+  for (const [k, v] of Object.entries(extraHeaders || {})) {
+    if (Array.isArray(v)) {
+      for (const item of v) h.append(k, item);
+    } else if (v !== undefined && v !== null) {
+      h.set(k, String(v));
+    }
+  }
+  return new Response(JSON.stringify(data), { status, headers: h });
 }
 
 export function upgradeThumbUrl(raw, videoId = "") {
@@ -66,6 +70,107 @@ export function extractSapisid(cookieHeader) {
   return "";
 }
 
+// Keep only essential Google/YouTube auth cookies so they fit cleanly in a <4KB HttpOnly session cookie
+const ESSENTIAL_YTM_COOKIES = new Set([
+  "SAPISID",
+  "__Secure-3PAPISID",
+  "__Secure-1PAPISID",
+  "SID",
+  "__Secure-1PSID",
+  "__Secure-3PSID",
+  "HSID",
+  "SSID",
+  "APISID",
+  "LOGIN_INFO",
+  "SIDCC",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSIDCC",
+  "__Secure-1PSIDTS",
+  "__Secure-3PSIDTS",
+  "VISITOR_INFO1_LIVE",
+  "PREF",
+]);
+
+export function extractEssentialYtmCookies(rawCookie) {
+  if (!rawCookie || typeof rawCookie !== "string") return "";
+  const kept = [];
+  for (const part of rawCookie.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (ESSENTIAL_YTM_COOKIES.has(name) && val) {
+      kept.push(`${name}=${val}`);
+    }
+  }
+  return kept.join("; ");
+}
+
+export function encodeB64Url(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function decodeB64Url(b64) {
+  try {
+    const pad = b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4);
+    const bin = atob(pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
+export function getRequestCookie(request, name) {
+  const raw = request.headers.get("Cookie") || "";
+  if (!raw) return "";
+  const re = new RegExp(`(?:^|;\\s*)${name}=([^;\\s]+)`);
+  const m = raw.match(re);
+  return m?.[1] ? m[1].trim() : "";
+}
+
+export function makeSessionCookie(name, value, maxAge = 2592000) {
+  if (!value) {
+    return `${name}=; Path=/api/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+  }
+  return `${name}=${value}; Path=/api/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+// Read YouTube auth (Cookie + OAuth Bearer + PO-Token) from either custom headers OR HttpOnly same-origin cookies
+// (so iOS Safari <audio src="/api/stream?mode=hls"> automatically authenticates every request!)
+export function readAuthFromRequest(request) {
+  let ytmCookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  if (!ytmCookie) {
+    const raw = getRequestCookie(request, "opus_ytm_auth");
+    if (raw) ytmCookie = decodeB64Url(raw);
+  }
+
+  let oauth = null;
+  const rawOauth = getRequestCookie(request, "opus_yt_oauth");
+  if (rawOauth) {
+    try { oauth = JSON.parse(decodeB64Url(rawOauth)); } catch {}
+  }
+
+  const hdrToken = (request.headers.get("X-YT-Token") || "").trim();
+  if (hdrToken && !oauth?.accessToken) {
+    oauth = { ...(oauth || {}), accessToken: hdrToken };
+  }
+
+  return {
+    ytmCookie,
+    accessToken: oauth?.accessToken || "",
+    refreshToken: oauth?.refreshToken || "",
+    clientId: oauth?.clientId || "",
+    clientSecret: oauth?.clientSecret || "",
+    expiresAt: Number(oauth?.expiresAt) || 0,
+    poToken: oauth?.poToken || "",
+  };
+}
+
 async function sha1Hex(input) {
   const data = new TextEncoder().encode(input);
   const hashBuf = await crypto.subtle.digest("SHA-1", data);
@@ -74,7 +179,7 @@ async function sha1Hex(input) {
     .join("");
 }
 
-export async function buildYtmAuthHeaders(cookieHeader) {
+export async function buildYtmAuthHeaders(cookieHeader, origin = "https://music.youtube.com") {
   const cleanCookie = (cookieHeader || "").replace(/[\r\n]+/g, " ").trim();
   if (!cleanCookie) return {};
   const sapisid = extractSapisid(cleanCookie);
@@ -82,11 +187,12 @@ export async function buildYtmAuthHeaders(cookieHeader) {
     throw new Error("Missing SAPISID in cookie — please copy the full Cookie header from music.youtube.com");
   }
   const ts = Math.floor(Date.now() / 1000);
-  const origin = "https://music.youtube.com";
   const digest = await sha1Hex(`${ts} ${sapisid} ${origin}`);
   return {
     Cookie: cleanCookie,
     Authorization: `SAPISIDHASH ${ts}_${digest}`,
+    Origin: origin,
+    Referer: `${origin}/`,
     "X-Origin": origin,
     "X-Goog-AuthUser": "0",
   };
@@ -105,7 +211,7 @@ export async function ytmPost(endpoint, body, cookieHeader = "") {
     ...body,
   };
 
-  const authHeaders = cookieHeader ? await buildYtmAuthHeaders(cookieHeader) : {};
+  const authHeaders = cookieHeader ? await buildYtmAuthHeaders(cookieHeader, "https://music.youtube.com") : {};
 
   const resp = await fetch(`https://music.youtube.com/youtubei/v1/${endpoint}?prettyPrint=false`, {
     method: "POST",
@@ -214,7 +320,6 @@ export function extractTracksFromYtm(root, limit = 30) {
   return out;
 }
 
-// Extract personalized shelves (Listen again, Quick picks, Forgotten favorites, etc.) from FEmusic_home
 export function extractHomeShelves(root) {
   const shelves = [];
 
@@ -261,7 +366,6 @@ export function extractHomeShelves(root) {
   return shelves.slice(0, 8);
 }
 
-// Extract user's YouTube Music playlists from FEmusic_liked_playlists
 export function extractPlaylistsFromYtm(root) {
   const seen = new Set();
   const out = [];

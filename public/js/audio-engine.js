@@ -1,4 +1,4 @@
-// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.4
+// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.5
 // - Pure single <audio playsinline> element attached to document.body (zero crossfade, zero audio-session conflicts)
 // - On iOS Safari: uses native Apple HLS v7 fMP4 (.m3u8 via /api/stream?mode=hls) so DASH-fragmented
 //   YouTube itag 140 AAC-LC streams play natively with zero MEDIA_ERR_SRC_NOT_SUPPORTED (code4),
@@ -122,15 +122,15 @@ export class OpusAudioEngine {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
     if (this.usesHlsFor(track)) {
-      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=24`;
+      return `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls&v=25`;
     }
     const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=24`;
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=25`;
   }
 
   rawAudioUrlFor(track) {
     const prefer = IS_IOS ? "mp4" : (this.webmFallback.has(track.id) ? "webm" : "mp4");
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=24`;
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=25`;
   }
 
   setBuffering(on) {
@@ -215,6 +215,7 @@ export class OpusAudioEngine {
     const baseUrl = this.rawAudioUrlFor(track);
     while (start < total) {
       const r = await fetch(`${baseUrl}&blob=1`, {
+        credentials: "include",
         headers: { Range: `bytes=${start}-` },
       });
       if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status}`);
@@ -284,6 +285,7 @@ export class OpusAudioEngine {
         const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
         const resp = await fetch("/api/stream", {
           method: "POST",
+          credentials: "include",
           headers: {
             "Content-Type": "application/json",
             ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
@@ -300,7 +302,9 @@ export class OpusAudioEngine {
           target.pause();
           target.muted = false;
           target.volume = 1;
+          if (IS_IOS && CAN_NATIVE_HLS) this.directMp4Fallback.delete(track.id);
           target.src = `${this.streamUrlFor(track)}&refresh=${Date.now()}`;
+          target.load();
           if (resumeAt > 1) {
             target.addEventListener(
               "loadedmetadata",
@@ -361,7 +365,7 @@ export class OpusAudioEngine {
       const checkUrl = this.usesHlsFor(track)
         ? `/api/stream?id=${encodeURIComponent(track.id)}&mode=hls`
         : this.rawAudioUrlFor(track);
-      const r = await fetch(checkUrl, this.usesHlsFor(track) ? {} : { headers: { Range: "bytes=0-1023" } });
+      const r = await fetch(checkUrl, this.usesHlsFor(track) ? { credentials: "include" } : { credentials: "include", headers: { Range: "bytes=0-1023" } });
       if (!r.ok) {
         why = `${((await r.json().catch(() => null))?.error || `HTTP ${r.status}`).slice(0, 80)}`;
       } else {
@@ -500,6 +504,7 @@ export class OpusAudioEngine {
     deck.volume = 1;
     deck.preload = "auto";
     deck.src = this.streamUrlFor(activeTrack);
+    deck.load();
     try {
       await deck.play();
     } catch (error) {
@@ -535,6 +540,7 @@ export class OpusAudioEngine {
 
   pause() {
     this.deck.pause();
+    this.setBuffering(false);
     this.updateMediaSessionState();
     this.emit();
   }
@@ -674,6 +680,7 @@ export class OpusAudioEngine {
     const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
     fetch("/api/stream", {
       method: "POST",
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
         ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
@@ -682,7 +689,7 @@ export class OpusAudioEngine {
     })
       .then(() => {
         if (this.usesHlsFor(nextTrack)) {
-          fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=24`).catch(() => {});
+          fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=hls&v=25`, { credentials: "include" }).catch(() => {});
         }
       })
       .catch(() => {});
@@ -712,7 +719,7 @@ export class OpusAudioEngine {
       }
 
       // Separate startup (8s) vs mid-playback stall (12s) watchdogs
-      if (this.isBuffering && this.bufferingSince && !this.errorRetrying && this.deck.src) {
+      if (!this.deck.paused && this.isBuffering && this.bufferingSince && !this.errorRetrying && this.deck.src) {
         const stuckFor = Date.now() - this.bufferingSince;
         const limit = this.hasStartedTrack ? STALL_TIMEOUT_MS : STARTUP_TIMEOUT_MS;
         if (stuckFor > limit) {

@@ -1,0 +1,165 @@
+{
+  "routes": [
+    {
+      "routePath": "/api/account",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/account.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/account",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/account.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/account",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/account.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/home",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/home.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/home",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/home.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/home",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/home.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/library",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/library.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/library",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/library.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/lyrics",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/lyrics.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/lyrics",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/lyrics.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/next",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/next.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/next",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/next.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/oauth",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/oauth.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/oauth",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/oauth.js:onRequestPost"
+      ]
+    },
+    {
+      "routePath": "/api/search",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/search.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/search",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/search.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/stream",
+      "mountPath": "/api",
+      "method": "GET",
+      "module": [
+        "api/stream.js:onRequestGet"
+      ]
+    },
+    {
+      "routePath": "/api/stream",
+      "mountPath": "/api",
+      "method": "HEAD",
+      "module": [
+        "api/stream.js:onRequestHead"
+      ]
+    },
+    {
+      "routePath": "/api/stream",
+      "mountPath": "/api",
+      "method": "OPTIONS",
+      "module": [
+        "api/stream.js:onRequestOptions"
+      ]
+    },
+    {
+      "routePath": "/api/stream",
+      "mountPath": "/api",
+      "method": "POST",
+      "module": [
+        "api/stream.js:onRequestPost"
+      ]
+    }
+  ],
+  "baseURL": "/"
+}

@@ -4,14 +4,18 @@ import {
   VR_UA,
   WEB_REMIX_UA,
   buildYtmAuthHeaders,
+  decodeB64Url,
+  encodeB64Url,
   jsonResponse,
+  readAuthFromRequest,
 } from "./_innertube.js";
 
 // Multi-client zero-cost audio extractor + verified HTTP Range proxy
-// + Native Apple HLS v7 fMP4 (.m3u8 via ISO-BMFF sidx parsing + unique 200 OK segment URLs).
-// Late-2026 InnerTube client order (matching yt-dlp 2026.10+):
-//   VISIONOS (token-free, full-length) -> TV_SAMSUNG -> WEB_EMBEDDED (Safari UA) -> ANDROID_VR -> IOS -> Piped -> Invidious.
+// + Native Apple HLS v7 fMP4 (.m3u8 via ISO-BMFF sidx parsing + unique 200 OK segment URLs)
+// + Automatic HttpOnly Cookie / OAuth Bearer / PO-Token authentication on every <audio> request.
 
+const ANDROID_MUSIC_UA =
+  "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14; Pixel 8 Pro Build/AP2A.240805.005) gzip";
 const VISIONOS_UA =
   "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU OS 26_5 like Mac OS X)";
 const TV_SAMSUNG_UA =
@@ -21,8 +25,60 @@ const SAFARI_MAC_UA =
 
 const CLIENTS = [
   {
+    tag: "TV_SAMSUNG",
+    ua: TV_SAMSUNG_UA,
+    origin: "https://www.youtube.com",
+    endpoint: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+    clientId: "7",
+    clientVer: "5.20260707",
+    sendAuth: true,
+    allowOAuth: true,
+    buildClient: () => ({
+      clientName: "TVHTML5",
+      clientVersion: "5.20260707",
+      hl: "en",
+      gl: "US",
+    }),
+  },
+  {
+    tag: "WEB_REMIX",
+    ua: WEB_REMIX_UA,
+    origin: "https://music.youtube.com",
+    endpoint: "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+    clientId: "67",
+    clientVer: "1.20260708.01.00",
+    sendAuth: true,
+    requireAuth: true,
+    buildClient: () => ({
+      clientName: "WEB_REMIX",
+      clientVersion: "1.20260708.01.00",
+      hl: "en",
+      gl: "US",
+    }),
+  },
+  {
+    tag: "ANDROID_MUSIC",
+    ua: ANDROID_MUSIC_UA,
+    origin: "https://music.youtube.com",
+    endpoint: "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+    clientId: "21",
+    clientVer: "7.27.52",
+    allowOAuth: true,
+    buildClient: () => ({
+      clientName: "ANDROID_MUSIC",
+      clientVersion: "7.27.52",
+      androidSdkVersion: 34,
+      osName: "Android",
+      osVersion: "14",
+      hl: "en",
+      gl: "US",
+    }),
+  },
+  {
     tag: "VISIONOS",
     ua: VISIONOS_UA,
+    origin: "https://www.youtube.com",
+    endpoint: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
     clientId: "101",
     clientVer: "1.02",
     buildClient: () => ({
@@ -37,21 +93,10 @@ const CLIENTS = [
     }),
   },
   {
-    tag: "TV_SAMSUNG",
-    ua: TV_SAMSUNG_UA,
-    clientId: "7",
-    clientVer: "5.20260707",
-    sendAuth: true,
-    buildClient: () => ({
-      clientName: "TVHTML5",
-      clientVersion: "5.20260707",
-      hl: "en",
-      gl: "US",
-    }),
-  },
-  {
     tag: "WEB_EMBEDDED",
     ua: SAFARI_MAC_UA,
+    origin: "https://www.youtube.com",
+    endpoint: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
     clientId: "56",
     clientVer: "1.20260708.01.00",
     thirdPartyEmbed: true,
@@ -66,6 +111,8 @@ const CLIENTS = [
   {
     tag: "ANDROID_VR",
     ua: VR_UA,
+    origin: "https://www.youtube.com",
+    endpoint: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
     clientId: "28",
     clientVer: "1.71.26",
     buildClient: () => ({
@@ -83,6 +130,8 @@ const CLIENTS = [
   {
     tag: "IOS",
     ua: IOS_UA,
+    origin: "https://www.youtube.com",
+    endpoint: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
     clientId: "5",
     clientVer: "20.10.4",
     buildClient: () => ({
@@ -196,6 +245,31 @@ function raceFirst(tasks) {
   });
 }
 
+async function ensureFreshAccessToken(auth) {
+  if (!auth?.accessToken) return "";
+  if (!auth.expiresAt || Date.now() < auth.expiresAt - 60000) return auth.accessToken;
+  if (!auth.refreshToken || !auth.clientId) return auth.accessToken;
+  try {
+    const params = new URLSearchParams({
+      client_id: auth.clientId,
+      refresh_token: auth.refreshToken,
+      grant_type: "refresh_token",
+    });
+    if (auth.clientSecret) params.set("client_secret", auth.clientSecret);
+    const resp = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: params,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.access_token) {
+      auth.accessToken = data.access_token;
+      auth.expiresAt = Date.now() + (Number(data.expires_in) || 3500) * 1000;
+    }
+  } catch {}
+  return auth.accessToken;
+}
+
 async function probeStreamUrl(streamUrl, ua) {
   try {
     const ctrl = new AbortController();
@@ -218,26 +292,46 @@ async function probeStreamUrl(streamUrl, ua) {
   }
 }
 
-async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempts, pinItag) {
+async function resolveWithClient(spec, videoId, preferMode, auth, attempts, pinItag) {
   try {
+    const hasCookie = Boolean(auth?.ytmCookie);
+    const hasOAuth = Boolean(auth?.accessToken);
+    if (spec.requireAuth && !hasCookie) return null;
+
     const ctx = { client: spec.buildClient() };
     if (spec.thirdPartyEmbed) ctx.thirdParty = { embedUrl: "https://www.youtube.com/" };
+
+    let authHeaders = {};
+    if (spec.allowOAuth && hasOAuth) {
+      authHeaders = { Authorization: `Bearer ${auth.accessToken}` };
+    } else if (spec.sendAuth && hasCookie) {
+      try {
+        authHeaders = await buildYtmAuthHeaders(auth.ytmCookie, spec.origin || "https://www.youtube.com");
+      } catch {}
+    }
+
     const headers = {
       "Content-Type": "application/json",
       "User-Agent": spec.ua,
       "X-YouTube-Client-Name": spec.clientId,
       "X-YouTube-Client-Version": spec.clientVer,
-      ...(spec.sendAuth ? authHeaders : {}),
+      ...authHeaders,
     };
+
+    const reqBody = { videoId, context: ctx, contentCheckOk: true, racyCheckOk: true };
+    if (auth?.poToken) {
+      reqBody.serviceIntegrityDimensions = { poToken: auth.poToken };
+    }
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
     let resp;
     try {
-      resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      resp = await fetch(spec.endpoint, {
         method: "POST",
         headers,
         signal: controller.signal,
-        body: JSON.stringify({ videoId, context: ctx, contentCheckOk: true, racyCheckOk: true }),
+        body: JSON.stringify(reqBody),
       });
     } finally { clearTimeout(timeout); }
     if (!resp.ok) {
@@ -266,13 +360,7 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
         const sc = scoreFormat(f, preferMp4, pinItag);
         if (sc > bestScore) { bestScore = sc; best = f; }
       }
-      // If no adaptive audio URL (e.g. formats-only client), fall back to progressive MP4 with AAC
-      if (!best) {
-        const progFormats = (data?.streamingData?.formats || []).filter(
-          (f) => f.url && String(f.mimeType || "").toLowerCase().includes("mp4")
-        );
-        best = progFormats.find((f) => Number(f.itag) === 18) || progFormats[0] || null;
-      }
+
     }
 
     if (!best?.url && !hlsManifestUrl) {
@@ -308,7 +396,6 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
       if (!hlsManifestUrl) return null;
     }
 
-    // Native Apple HLS manifest fallback (e.g. VISIONOS hlsManifestUrl)
     if (hlsManifestUrl) {
       attempts.push(`${spec.tag}: hls_manifest`);
       return {
@@ -332,15 +419,18 @@ async function resolveWithClient(spec, videoId, preferMode, authHeaders, attempt
   }
 }
 
-async function resolveWithInnerTube(videoId, preferMode, cookie, attempts, pinItag) {
-  let authHeaders = {};
-  if (cookie) {
-    try { authHeaders = await buildYtmAuthHeaders(cookie); } catch {}
+async function resolveWithInnerTube(videoId, preferMode, auth, attempts, pinItag) {
+  if (auth?.accessToken) {
+    await ensureFreshAccessToken(auth);
   }
+  const hasAuth = Boolean(auth?.ytmCookie || auth?.accessToken);
+  const ordered = hasAuth
+    ? CLIENTS
+    : CLIENTS.filter((c) => !c.requireAuth).sort((a, b) => (a.tag === 'VISIONOS' ? -2 : a.tag === 'ANDROID_MUSIC' ? -1 : 0) - (b.tag === 'VISIONOS' ? -2 : b.tag === 'ANDROID_MUSIC' ? -1 : 0));
   return raceFirst(
-    CLIENTS.map(async (spec, i) => {
-      if (i > 0) await sleep(i * 250);
-      return resolveWithClient(spec, videoId, preferMode, authHeaders, attempts, pinItag);
+    ordered.map(async (spec, i) => {
+      if (i > 0) await sleep(i * 220);
+      return resolveWithClient(spec, videoId, preferMode, auth, attempts, pinItag);
     })
   );
 }
@@ -484,8 +574,6 @@ function resolveWithFallbacks(videoId, preferMode, attempts) {
   ]);
 }
 
-// ISO/IEC 14496-12 §8.16.3 Segment Index Box (sidx) parser for wrapping YouTube DASH fMP4
-// (itag 140) into an RFC 8216 Apple HLS v7 VOD playlist with unique 200 OK segment URLs.
 export function parseSidxBox(buf, sidxFileOffset) {
   if (!buf || buf.byteLength < 32) return null;
   const dv = new DataView(buf);
@@ -572,7 +660,32 @@ async function fetchRangeBuffer(streamUrl, ua, start, end) {
   }
 }
 
-async function fetchUpstreamHlsAudioPlaylist(hlsManifestUrl, ua) {
+function isAllowedMediaHost(rawUrl) {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return h.endsWith(".googlevideo.com") || h.endsWith(".youtube.com") || h.endsWith(".ytimg.com");
+  } catch {
+    return false;
+  }
+}
+
+function rewriteHlsPlaylistUrls(plText, videoId, origin) {
+  const wrap = (u) => `${origin}/api/stream?id=${encodeURIComponent(videoId)}&mode=hlsseg&u=${encodeURIComponent(encodeB64Url(u))}`;
+  return plText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#")) {
+        return line.replace(/URI="(https?:\/\/[^"]+)"/g, (_, u) => `URI="${wrap(u)}"`);
+      }
+      if (/^https?:\/\//i.test(trimmed)) return wrap(trimmed);
+      return line;
+    })
+    .join("\n");
+}
+
+async function fetchUpstreamHlsAudioPlaylist(hlsManifestUrl, ua, videoId, origin) {
   if (!hlsManifestUrl) return null;
   try {
     const ctrl = new AbortController();
@@ -585,9 +698,8 @@ async function fetchUpstreamHlsAudioPlaylist(hlsManifestUrl, ua) {
     const masterText = await masterResp.text();
     if (masterText.includes("#EXTINF:")) {
       const segs = (masterText.match(/#EXTINF:/g) || []).length;
-      return { m3u8: masterText, segmentCount: segs };
+      return { m3u8: rewriteHlsPlaylistUrls(masterText, videoId, origin), segmentCount: segs };
     }
-    // Pick highest-bitrate audio-only AAC playlist from master manifest
     const audioMatches = [...masterText.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\n]*URI="([^"]+)"/g)];
     let targetUri = audioMatches.find((m) => /mp4a|aac|234|233/i.test(m[0]))?.[1] || audioMatches[0]?.[1];
     if (!targetUri) {
@@ -600,7 +712,7 @@ async function fetchUpstreamHlsAudioPlaylist(hlsManifestUrl, ua) {
     const plText = await plResp.text();
     if (!plText.includes("#EXTINF:")) return null;
     const segs = (plText.match(/#EXTINF:/g) || []).length;
-    return { m3u8: plText, segmentCount: segs };
+    return { m3u8: rewriteHlsPlaylistUrls(plText, videoId, origin), segmentCount: segs };
   } catch {
     return null;
   }
@@ -655,9 +767,8 @@ async function buildHlsPlaylist(resolved, videoId, origin) {
     }
   }
 
-  // Fallback to native YouTube HLS manifest if provided by VISIONOS / IOS
   if (resolved.hlsManifestUrl) {
-    return fetchUpstreamHlsAudioPlaylist(resolved.hlsManifestUrl, resolved.ua);
+    return fetchUpstreamHlsAudioPlaylist(resolved.hlsManifestUrl, resolved.ua, videoId, origin);
   }
   return null;
 }
@@ -665,21 +776,30 @@ async function buildHlsPlaylist(resolved, videoId, origin) {
 const INFLIGHT = new Map();
 const STREAM_CACHE_SECONDS = 1500;
 
-async function resolveAudioStream(videoId, preferMode, requestUrl, cookie = "", bypassCache = false) {
-  const key = `${videoId}|${preferMode}|${bypassCache ? 1 : 0}`;
+function authTag(auth) {
+  const parts = [];
+  if (auth?.accessToken) parts.push("oauth");
+  if (auth?.ytmCookie) parts.push("cookie");
+  if (auth?.poToken) parts.push("pot");
+  return parts.length ? parts.join("+") : "none";
+}
+
+async function resolveAudioStream(videoId, preferMode, requestUrl, auth, bypassCache = false) {
+  const aFlag = auth?.accessToken || auth?.ytmCookie ? 1 : 0;
+  const key = `${videoId}|${preferMode}|${aFlag}|${bypassCache ? 1 : 0}`;
   const existing = INFLIGHT.get(key);
   if (existing) return existing;
-  const job = doResolve(videoId, preferMode, requestUrl, cookie, bypassCache).finally(() => {
+  const job = doResolve(videoId, preferMode, requestUrl, auth, bypassCache, aFlag).finally(() => {
     INFLIGHT.delete(key);
   });
   INFLIGHT.set(key, job);
   return job;
 }
 
-async function doResolve(videoId, preferMode, requestUrl, cookie, bypassCache) {
+async function doResolve(videoId, preferMode, requestUrl, auth, bypassCache, aFlag) {
   const cache = caches.default;
   const cacheKey = new Request(
-    `${new URL(requestUrl).origin}/__opus_stream_v7/${videoId}?prefer=${preferMode}`
+    `${new URL(requestUrl).origin}/__opus_stream_v8/${videoId}?prefer=${preferMode}&auth=${aFlag}`
   );
   let pinItag = 0;
   try {
@@ -692,7 +812,7 @@ async function doResolve(videoId, preferMode, requestUrl, cookie, bypassCache) {
   } catch {}
 
   const attempts = [];
-  let resolved = await resolveWithInnerTube(videoId, preferMode, cookie, attempts, pinItag);
+  let resolved = await resolveWithInnerTube(videoId, preferMode, auth, attempts, pinItag);
   if (!resolved) resolved = await resolveWithFallbacks(videoId, preferMode, attempts);
   if (resolved) {
     try {
@@ -718,26 +838,49 @@ export async function onRequestPost({ request }) {
   const body = await request.json().catch(() => ({}));
   const videoId = (body.id || "").trim();
   const preferMode = body.prefer === "prog" ? "prog" : body.prefer === "webm" ? "webm" : "mp4";
-  const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  const auth = readAuthFromRequest(request);
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return jsonResponse({ error: "Invalid video id" }, 400);
+  }
+
+  if (mode === "hlsseg") {
+    const rawU = (url.searchParams.get("u") || "").trim();
+    const targetUrl = decodeB64Url(rawU);
+    if (!targetUrl || !isAllowedMediaHost(targetUrl)) {
+      return jsonResponse({ error: "Invalid segment host" }, 400);
+    }
+    const segResp = await fetch(targetUrl, {
+      headers: { "User-Agent": VISIONOS_UA, Accept: "*/*" },
+    });
+    if (!segResp.ok) {
+      return jsonResponse({ error: `Segment HTTP ${segResp.status}` }, 502, { "Cache-Control": "no-store" });
+    }
+    const sh = new Headers(CORS_HEADERS);
+    sh.set("Content-Type", segResp.headers.get("Content-Type") || "audio/mp4");
+    sh.set("Cache-Control", "private, max-age=1800");
+    const cl = segResp.headers.get("Content-Length");
+    if (cl) sh.set("Content-Length", cl);
+    return new Response(segResp.body, { status: 200, headers: sh });
   }
   const { resolved, attempts } = await resolveAudioStream(
     videoId,
     preferMode,
     request.url,
-    cookie,
+    auth,
     Boolean(body.refresh)
   );
   if (!resolved) {
-    return jsonResponse({ ok: false, error: `No AAC stream (${attempts.slice(0, 4).join(", ")})`, attempts }, 502, {
-      "Cache-Control": "no-store",
-    });
+    return jsonResponse(
+      { ok: false, authMode: authTag(auth), error: `No AAC (${attempts.slice(0, 4).join(", ")})`, attempts },
+      502,
+      { "Cache-Control": "no-store" }
+    );
   }
   return jsonResponse(
     {
       ok: true,
       id: videoId,
+      authMode: authTag(auth),
       source: resolved.source,
       mimeType: resolved.mimeType,
       codec: resolved.codec || "mp4a.40.2",
@@ -756,7 +899,7 @@ export async function onRequestGet({ request }) {
   const mode = url.searchParams.get("mode") || "audio";
   const pRaw = url.searchParams.get("prefer");
   const preferMode = mode === "hls" ? "mp4" : (pRaw === "prog" ? "prog" : pRaw === "webm" ? "webm" : "mp4");
-  const cookie = (request.headers.get("X-YTM-Cookie") || "").trim();
+  const auth = readAuthFromRequest(request);
 
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return jsonResponse({ error: "Invalid video id" }, 400);
@@ -767,7 +910,7 @@ export async function onRequestGet({ request }) {
     videoId,
     preferMode,
     request.url,
-    cookie,
+    auth,
     bypassCache
   );
 
@@ -776,6 +919,7 @@ export async function onRequestGet({ request }) {
       {
         id: videoId,
         ok: Boolean(resolved),
+        authMode: authTag(auth),
         source: resolved?.source || null,
         mimeType: resolved?.mimeType || null,
         codec: resolved?.codec || null,
@@ -791,14 +935,17 @@ export async function onRequestGet({ request }) {
   }
 
   if (!resolved) {
-    return jsonResponse({ error: `No AAC stream (${attempts.slice(0, 4).join(", ")})`, attempts }, 502, {
-      "Cache-Control": "no-store",
-    });
+    return jsonResponse(
+      { error: `No AAC (${attempts.slice(0, 4).join(", ")})`, authMode: authTag(auth), attempts },
+      502,
+      { "Cache-Control": "no-store" }
+    );
   }
 
   if (mode === "meta") {
     return jsonResponse({
       id: videoId,
+      authMode: authTag(auth),
       source: resolved.source,
       mimeType: resolved.mimeType,
       codec: resolved.codec || "mp4a.40.2",
@@ -808,10 +955,10 @@ export async function onRequestGet({ request }) {
     });
   }
 
-  // Native Apple HLS v7 fMP4 VOD playlist for iOS Safari <audio>
   if (mode === "hls") {
     const cache = caches.default;
-    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v8/${videoId}`);
+    const aFlag = auth?.accessToken || auth?.ytmCookie ? 1 : 0;
+    const hlsCacheKey = new Request(`${url.origin}/__opus_hls_v9/${videoId}?auth=${aFlag}`);
     if (!bypassCache) {
       try {
         const cachedHls = await cache.match(hlsCacheKey);
@@ -821,7 +968,7 @@ export async function onRequestGet({ request }) {
 
     let hls = await buildHlsPlaylist(resolved, videoId, url.origin);
     if (!hls && !bypassCache) {
-      const fresh = await resolveAudioStream(videoId, "mp4", request.url, cookie, true);
+      const fresh = await resolveAudioStream(videoId, "mp4", request.url, auth, true);
       if (fresh.resolved) {
         hls = await buildHlsPlaylist(fresh.resolved, videoId, url.origin);
       }
@@ -862,7 +1009,6 @@ export async function onRequestGet({ request }) {
   const rangeHeader = isHlsSeg ? `bytes=${segRangeParam}` : request.headers.get("Range");
   const CHUNK = 8 * 1024 * 1024;
 
-  // Never rewrite explicit bounded byte ranges; only cap open-ended `bytes=start-` requests to 8 MB chunks.
   let upstreamRange = rangeHeader;
   const m = !isHlsSeg && rangeHeader && rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
   if (m && m[2] === "") {
@@ -908,7 +1054,7 @@ export async function onRequestGet({ request }) {
       if (u) { note(u); try { await u.body?.cancel(); } catch {} }
     }
     if (upstream || attempt === 1) break;
-    const freshRes = await resolveAudioStream(videoId, preferMode, request.url, cookie, true);
+    const freshRes = await resolveAudioStream(videoId, preferMode, request.url, auth, true);
     if (!freshRes.resolved || !freshRes.resolved.url) {
       return jsonResponse(
         {

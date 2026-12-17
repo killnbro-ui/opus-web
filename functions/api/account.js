@@ -1,7 +1,30 @@
-import { CORS_HEADERS, jsonResponse, upgradeThumbUrl, ytmPost } from "./_innertube.js";
+import {
+  CORS_HEADERS,
+  encodeB64Url,
+  extractEssentialYtmCookies,
+  jsonResponse,
+  makeSessionCookie,
+  readAuthFromRequest,
+  upgradeThumbUrl,
+  ytmPost,
+} from "./_innertube.js";
 
 export async function onRequestOptions() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+
+export async function onRequestGet({ request }) {
+  const auth = readAuthFromRequest(request);
+  return jsonResponse(
+    {
+      ok: true,
+      hasCookieSession: Boolean(auth.ytmCookie),
+      hasOAuthToken: Boolean(auth.accessToken),
+      hasPoToken: Boolean(auth.poToken),
+    },
+    200,
+    { "Cache-Control": "private, no-store" }
+  );
 }
 
 function extractAccountInfo(root) {
@@ -41,6 +64,49 @@ function extractAccountInfo(root) {
 export async function onRequestPost({ request }) {
   try {
     const body = await request.json().catch(() => ({}));
+
+    if (body.action === "signout") {
+      return jsonResponse(
+        { ok: true, signedOut: true },
+        200,
+        {
+          "Cache-Control": "private, no-store",
+          "Set-Cookie": [
+            makeSessionCookie("opus_ytm_auth", ""),
+            makeSessionCookie("opus_yt_oauth", ""),
+          ],
+        }
+      );
+    }
+
+    if (body.action === "save_token") {
+      const accessToken = String(body.accessToken || "").trim();
+      const poToken = String(body.poToken || "").trim();
+      if (!accessToken && !poToken) {
+        return jsonResponse({ ok: false, error: "Provide an OAuth access token or PO-Token" }, 400, {
+          "Cache-Control": "private, no-store",
+        });
+      }
+      const payload = encodeB64Url(
+        JSON.stringify({
+          accessToken,
+          refreshToken: String(body.refreshToken || "").trim(),
+          clientId: String(body.clientId || "").trim(),
+          clientSecret: String(body.clientSecret || "").trim(),
+          expiresAt: Number(body.expiresAt) || 0,
+          poToken,
+        })
+      );
+      return jsonResponse(
+        { ok: true, hasOAuthToken: Boolean(accessToken), hasPoToken: Boolean(poToken) },
+        200,
+        {
+          "Cache-Control": "private, no-store",
+          "Set-Cookie": makeSessionCookie("opus_yt_oauth", payload),
+        }
+      );
+    }
+
     const cookie = (request.headers.get("X-YTM-Cookie") || body.cookie || "").trim();
     if (!cookie) {
       return jsonResponse({ ok: false, error: "Cookie is required" }, 400, {
@@ -61,16 +127,23 @@ export async function onRequestPost({ request }) {
       );
     }
 
+    const essential = extractEssentialYtmCookies(cookie) || cookie.slice(0, 3500);
+    const encoded = encodeB64Url(essential);
+
     return jsonResponse(
       {
         ok: true,
         signedIn: true,
+        streamAuthSynced: true,
         name: info.name,
         handle: info.handle,
         avatar: info.avatar,
       },
       200,
-      { "Cache-Control": "private, no-store" }
+      {
+        "Cache-Control": "private, no-store",
+        "Set-Cookie": makeSessionCookie("opus_ytm_auth", encoded),
+      }
     );
   } catch (err) {
     return jsonResponse(

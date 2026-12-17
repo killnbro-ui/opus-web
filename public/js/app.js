@@ -683,6 +683,7 @@ function renderMain() {
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
                 <button id="setRefreshYtmBtn" class="pill-action glass">Refresh Feed</button>
                 <button id="setReconnectYtmBtn" class="pill-action glass">Update Cookie</button>
+                <button id="setYtTokenBtn" class="pill-action glass">Token Login</button>
                 <button id="setSignOutYtmBtn" class="pill-action glass" style="color:var(--danger)">Sign Out</button>
               </div>`
             : `<div class="setting-row">
@@ -692,7 +693,10 @@ function renderMain() {
                 </div>
               </div>
               <div style="margin-top:6px">
-                <button id="setConnectYtmBtn" class="pill-action glass">Connect YouTube Music</button>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button id="setConnectYtmBtn" class="pill-action glass">Connect YouTube Music</button>
+                  <button id="setYtTokenBtn" class="pill-action glass">YouTube Token Login</button>
+                </div>
               </div>`
         }
       </div>
@@ -768,7 +772,7 @@ function renderMain() {
       </div>
 
       <div class="settings-group glass">
-        <h3 class="settings-group-title">Diagnostics · Opus Web v2.4</h3>
+        <h3 class="settings-group-title">Diagnostics · Opus Web v2.5</h3>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button id="diagStreamBtn" class="pill-action glass">Test Audio Stream</button>
           <button id="forceReloadBtn" class="pill-action glass">Clear Cache & Reload</button>
@@ -830,9 +834,17 @@ function renderMain() {
         showToast("Syncing your YouTube Music feed…");
       });
     }
+    const setTok = main.querySelector("#setYtTokenBtn");
+    if (setTok) setTok.addEventListener("click", openYtTokenModal);
     const setOut = main.querySelector("#setSignOutYtmBtn");
     if (setOut) {
       setOut.addEventListener("click", () => {
+        fetch("/api/account", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "signout" }),
+        }).catch(() => {});
         store.clearYtmAuth();
         uiState.homeCache = {};
         uiState.ytmPlaylists = [];
@@ -850,17 +862,19 @@ function renderMain() {
         try {
           const cookie = store.getYtmCookie();
           const r = await fetch("/api/stream?id=dQw4w9WgXcQ&mode=debug", {
+            credentials: "include",
             headers: cookie ? { "X-YTM-Cookie": cookie } : {},
           });
           const d = await r.json();
           let hlsNote = "";
           if (d.ok) {
-            const hr = await fetch("/api/stream?id=dQw4w9WgXcQ&mode=hls");
+            const hr = await fetch("/api/stream?id=dQw4w9WgXcQ&mode=hls", { credentials: "include" });
             hlsNote = hr.ok ? ` · HLS v7 OK (${hr.headers.get("X-Opus-Segments") || "?"} segs)` : ` · HLS ${hr.status}`;
           }
+          const authInfo = `Auth:${d.authMode || "none"}`;
           diagOut.textContent = d.ok
-            ? `OK via ${d.source} (${d.qualityLabel})${hlsNote} · ${(d.attempts || []).join(" | ")}`
-            : `FAILED · ${(d.attempts || [d.error]).join(" | ")}`;
+            ? `OK (${authInfo}) via ${d.source} (${d.qualityLabel})${hlsNote} · ${(d.attempts || []).join(" | ")}`
+            : `FAILED (${authInfo}) · ${(d.attempts || [d.error]).join(" | ")}`;
         } catch (e) {
           diagOut.textContent = `Error: ${e.message}`;
         }
@@ -1266,6 +1280,7 @@ function openYtmLoginModal() {
     try {
       const resp = await fetch("/api/account", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json", "X-YTM-Cookie": parsedCookie },
         body: JSON.stringify({}),
       });
@@ -1296,6 +1311,128 @@ function openYtmLoginModal() {
       errEl.style.display = "block";
       submitBtn.disabled = false;
       submitBtn.textContent = "Connect & Sync Feed";
+    }
+  };
+}
+
+
+function openYtTokenModal() {
+  let pollTimer = null;
+  const stopPoll = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
+  const savedCid = localStorage.getItem("opus_oauth_cid") || "";
+  const savedSec = localStorage.getItem("opus_oauth_sec") || "";
+
+  openModal(`
+    <div class="modal-title">YouTube Stream Token Login</div>
+    <p style="font-size:12.5px;color:var(--muted);margin:0 0 10px;line-height:1.45">
+      Authenticates every iOS <code>&lt;audio&gt;</code> stream with your own Google account via an HttpOnly session cookie so YouTube stops blocking Cloudflare edge IPs.
+    </p>
+    <div style="font-size:12px;font-weight:700;margin-bottom:6px">Option A · 1-Tap Device Code (google.com/device)</div>
+    <p style="font-size:11.5px;color:var(--muted);margin:0 0 8px;line-height:1.4">
+      Create a free OAuth Client ID (type: <b>TVs and Limited Input devices</b>) in Google Cloud Console, paste it below, and tap <b>Get 1-Tap Login Code</b>.
+    </p>
+    <input id="ytOauthCid" class="search-input" style="width:100%;margin-bottom:6px;padding:10px 12px;font-size:12.5px" placeholder="Google OAuth TV Client ID (*.apps.googleusercontent.com)" value="${esc(savedCid)}" />
+    <input id="ytOauthSec" class="search-input" style="width:100%;margin-bottom:8px;padding:10px 12px;font-size:12.5px" placeholder="Client Secret (optional if public)" value="${esc(savedSec)}" />
+    <div id="ytDeviceBox" style="display:none;padding:10px;border-radius:12px;background:rgba(255,255,255,0.06);margin-bottom:8px;text-align:center">
+      <div style="font-size:11.5px;color:var(--muted)">Enter this code on Google:</div>
+      <div id="ytUserCode" style="font-size:24px;font-weight:800;letter-spacing:3px;margin:4px 0"></div>
+      <a id="ytVerifyLink" href="https://www.google.com/device" target="_blank" rel="noopener" class="pill-action glass" style="display:inline-block;margin-top:4px;text-decoration:none">Open google.com/device ↗</a>
+      <div id="ytPollStatus" style="font-size:11.5px;color:var(--muted);margin-top:6px">Waiting for you to tap Allow…</div>
+    </div>
+    <button id="ytStartDeviceBtn" class="modal-btn" style="text-align:center;font-weight:700;background:var(--accent);color:var(--bg);margin-bottom:12px">Get 1-Tap Login Code</button>
+
+    <div style="font-size:12px;font-weight:700;margin-bottom:6px">Option B · Paste OAuth Bearer or PO-Token</div>
+    <input id="ytDirectToken" class="search-input" style="width:100%;margin-bottom:6px;padding:10px 12px;font-size:12.5px" placeholder="OAuth Access Token (ya29.…)" />
+    <input id="ytPoToken" class="search-input" style="width:100%;margin-bottom:8px;padding:10px 12px;font-size:12.5px" placeholder="Optional YouTube PO-Token" />
+    <div id="ytTokErr" style="display:none;color:#ff8a96;font-size:12px;margin-bottom:8px"></div>
+    <div class="modal-btn-list">
+      <button id="ytSaveDirectTok" class="modal-btn" style="text-align:center;font-weight:700">Save Token</button>
+      <button id="ytTokClose" class="modal-btn" style="text-align:center;opacity:0.7">Close</button>
+    </div>
+  `);
+
+  const errEl = document.getElementById("ytTokErr");
+  const showErr = (msg) => { errEl.textContent = msg; errEl.style.display = "block"; };
+  document.getElementById("ytTokClose").onclick = () => { stopPoll(); closeModal(); };
+
+  document.getElementById("ytStartDeviceBtn").onclick = async () => {
+    stopPoll();
+    errEl.style.display = "none";
+    const clientId = document.getElementById("ytOauthCid").value.trim();
+    const clientSecret = document.getElementById("ytOauthSec").value.trim();
+    if (!clientId) return showErr("Paste your Google OAuth TV Client ID first.");
+    localStorage.setItem("opus_oauth_cid", clientId);
+    if (clientSecret) localStorage.setItem("opus_oauth_sec", clientSecret);
+    const btn = document.getElementById("ytStartDeviceBtn");
+    btn.disabled = true;
+    btn.textContent = "Requesting code…";
+    try {
+      const r = await fetch("/api/oauth", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "start", clientId }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) {
+        showErr(d.error || "Failed to start Google device login.");
+        btn.disabled = false;
+        btn.textContent = "Get 1-Tap Login Code";
+        return;
+      }
+      document.getElementById("ytDeviceBox").style.display = "block";
+      document.getElementById("ytUserCode").textContent = d.userCode;
+      document.getElementById("ytVerifyLink").href = d.verificationUrl || "https://www.google.com/device";
+      btn.textContent = "Code Active — Tap Link Above";
+
+      const intervalMs = Math.max(4000, (d.interval || 5) * 1000);
+      pollTimer = setInterval(async () => {
+        try {
+          const pr = await fetch("/api/oauth", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "poll", clientId, clientSecret, deviceCode: d.deviceCode }),
+          });
+          const pd = await pr.json();
+          if (pd.status === "authorized") {
+            stopPoll();
+            closeModal();
+            showToast("YouTube OAuth token active for streaming!");
+          } else if (pd.status === "error") {
+            stopPoll();
+            showErr(pd.error || "Authorization failed.");
+            btn.disabled = false;
+            btn.textContent = "Get 1-Tap Login Code";
+          }
+        } catch {}
+      }, intervalMs);
+    } catch {
+      showErr("Network error starting device login.");
+      btn.disabled = false;
+      btn.textContent = "Get 1-Tap Login Code";
+    }
+  };
+
+  document.getElementById("ytSaveDirectTok").onclick = async () => {
+    errEl.style.display = "none";
+    const accessToken = document.getElementById("ytDirectToken").value.trim();
+    const poToken = document.getElementById("ytPoToken").value.trim();
+    if (!accessToken && !poToken) return showErr("Paste an Access Token or PO-Token first.");
+    try {
+      const r = await fetch("/api/account", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "save_token", accessToken, poToken }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) return showErr(d.error || "Could not save token.");
+      stopPoll();
+      closeModal();
+      showToast("YouTube stream token saved!");
+    } catch {
+      showErr("Network error saving token.");
     }
   };
 }
@@ -1471,6 +1608,16 @@ if ("serviceWorker" in navigator) {
 if (store.state.queue.length && store.state.queueIndex >= 0) {
   engine.queue = [...store.state.queue];
   engine.queueIndex = store.state.queueIndex;
+}
+
+// Silently sync any saved YouTube Music cookie into HttpOnly stream cookie for iOS <audio>
+if (store.getYtmCookie && store.getYtmCookie()) {
+  fetch("/api/account", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", "X-YTM-Cookie": store.getYtmCookie() },
+    body: "{}",
+  }).catch(() => {});
 }
 
 applyTheme();
