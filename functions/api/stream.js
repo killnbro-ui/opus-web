@@ -89,30 +89,47 @@ const INVIDIOUS_INSTANCES = [
   "https://yewtu.be",
 ];
 
-function scoreFormat(fmt, preferMp4) {
+function scoreFormat(fmt, preferMp4, pinItag) {
   const mime = (fmt.mimeType || "").toLowerCase();
   if (!mime.startsWith("audio/")) return -1;
   const isMp4 = mime.includes("mp4") || mime.includes("m4a") || mime.includes("mp4a");
   const isOpus = mime.includes("opus") || mime.includes("webm");
+  // Safari/iOS <audio> cannot reliably decode WebM/Opus: it "plays" with no sound or errors out.
+  // When MP4 is requested, never fall back to WebM; let the next client/provider try instead.
+  if (preferMp4 && !isMp4) return -1;
   const kbps = (fmt.averageBitrate || fmt.bitrate || 0) / 1000;
   let score = kbps;
-  if (preferMp4) {
-    if (isMp4) score += 1000;
-    else if (isOpus) score -= 500;
-  } else {
-    if (isOpus) score += 200;
-    else if (isMp4) score += 150;
-  }
+  if (preferMp4) score += 1000;
+  else if (isOpus) score += 200;
+  else if (isMp4) score += 150;
   const track = fmt.audioTrack;
   if (track?.audioIsDefault) score += 300;
   if (track?.displayName && /original/i.test(track.displayName)) score += 250;
+  // Keep the same encoding when a URL is refreshed mid-playback so byte ranges stay consistent.
+  if (pinItag && fmt.itag === pinItag) score += 5000;
   return score;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Resolves with the first non-null result; null once every task has finished empty-handed.
+function raceFirst(tasks) {
+  return new Promise((resolve) => {
+    let pending = tasks.length;
+    if (!pending) return resolve(null);
+    for (const t of tasks) {
+      Promise.resolve(t)
+        .then((v) => { if (v) resolve(v); })
+        .catch(() => {})
+        .finally(() => { if (--pending === 0) resolve(null); });
+    }
+  });
 }
 
 async function probeStreamUrl(streamUrl, ua) {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2200);
+    const timer = setTimeout(() => ctrl.abort(), 2500);
     const resp = await fetch(streamUrl, {
       headers: {
         "User-Agent": ua || IOS_UA,
@@ -133,246 +150,232 @@ async function probeStreamUrl(streamUrl, ua) {
   }
 }
 
-async function resolveWithInnerTube(videoId, preferMp4, cookie, attempts) {
+async function resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts, pinItag) {
+  try {
+    const ctx = { client: spec.buildClient() };
+    if (spec.thirdPartyEmbed) ctx.thirdParty = { embedUrl: "https://www.youtube.com/" };
+    const headers = {
+      "Content-Type": "application/json",
+      "User-Agent": spec.ua,
+      "X-YouTube-Client-Name": spec.clientId,
+      "X-YouTube-Client-Version": spec.clientVer,
+      ...(spec.thirdPartyEmbed ? authHeaders : {}),
+    };
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+    let resp;
+    try {
+      resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({ videoId, context: ctx, contentCheckOk: true, racyCheckOk: true }),
+      });
+    } finally { clearTimeout(timeout); }
+    if (!resp.ok) {
+      attempts.push(`${spec.tag}: http_${resp.status}`);
+      return null;
+    }
+    const data = await resp.json();
+    const pStatus = data?.playabilityStatus?.status;
+    if (pStatus !== "OK") {
+      attempts.push(`${spec.tag}: ${pStatus || "NOT_OK"}`);
+      return null;
+    }
+
+    let best = null;
+    let bestScore = -1;
+    for (const f of data?.streamingData?.adaptiveFormats || []) {
+      if (!f.url) continue;
+      const sc = scoreFormat(f, preferMp4, pinItag);
+      if (sc > bestScore) { bestScore = sc; best = f; }
+    }
+    if (!best?.url) {
+      attempts.push(`${spec.tag}: no_${preferMp4 ? "mp4_" : ""}audio_url`);
+      return null;
+    }
+
+    const probe = await probeStreamUrl(best.url, spec.ua);
+    if (!probe.ok) {
+      attempts.push(`${spec.tag}: probe_${probe.status}`);
+      return null;
+    }
+
+    const cleanMime = (best.mimeType || "audio/mp4").split(";")[0].trim();
+    const kbps = Math.round((best.averageBitrate || best.bitrate || 128000) / 1000);
+    const codec = cleanMime.includes("mp4") ? "AAC" : cleanMime.includes("webm") ? "Opus" : "Audio";
+    attempts.push(`${spec.tag}: ok_${probe.status}`);
+    return {
+      url: best.url,
+      mimeType: cleanMime,
+      itag: best.itag || 0,
+      ua: spec.ua,
+      source: spec.tag,
+      qualityLabel: `${codec} · ${Math.min(kbps, 320)} kbps`,
+      durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
+    };
+  } catch (e) {
+    attempts.push(`${spec.tag}: ${e?.name === "AbortError" ? "timeout" : "exc"}`);
+    return null;
+  }
+}
+
+// All InnerTube clients race in parallel (lightly staggered) instead of running one after another.
+async function resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinItag) {
   let authHeaders = {};
   if (cookie) {
-    try {
-      authHeaders = await buildYtmAuthHeaders(cookie);
-    } catch {}
+    try { authHeaders = await buildYtmAuthHeaders(cookie); } catch {}
   }
-
-  for (const spec of CLIENTS) {
-    try {
-      const ctx = { client: spec.buildClient() };
-      if (spec.thirdPartyEmbed) {
-        ctx.thirdParty = { embedUrl: "https://www.youtube.com/" };
-      }
-      const headers = {
-        "Content-Type": "application/json",
-        "User-Agent": spec.ua,
-        "X-YouTube-Client-Name": spec.clientId,
-        "X-YouTube-Client-Version": spec.clientVer,
-        ...(spec.tag === "TVHTML5_EMBED" || spec.tag === "WEB_EMBEDDED" ? authHeaders : {}),
-      };
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5200);
-      let resp;
-      try {
-        resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-          method: "POST",
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            videoId,
-            context: ctx,
-            contentCheckOk: true,
-            racyCheckOk: true,
-          }),
-        });
-      } finally { clearTimeout(timeout); }
-      if (!resp.ok) {
-        attempts.push(`${spec.tag}: http_${resp.status}`);
-        continue;
-      }
-      const data = await resp.json();
-      const pStatus = data?.playabilityStatus?.status;
-      if (pStatus !== "OK") {
-        attempts.push(`${spec.tag}: ${pStatus || "NOT_OK"}`);
-        continue;
-      }
-
-      const adaptive = data?.streamingData?.adaptiveFormats || [];
-      let best = null;
-      let bestScore = -1;
-      for (const f of adaptive) {
-        if (!f.url) continue;
-        const sc = scoreFormat(f, preferMp4);
-        if (sc > bestScore) {
-          bestScore = sc;
-          best = f;
-        }
-      }
-      if (!best) {
-        const prog = data?.streamingData?.formats || [];
-        for (const f of prog) {
-          if (f.url) {
-            best = f;
-            break;
-          }
-        }
-      }
-      if (!best?.url) {
-        attempts.push(`${spec.tag}: no_url`);
-        continue;
-      }
-
-      const probe = await probeStreamUrl(best.url, spec.ua);
-      if (!probe.ok) {
-        attempts.push(`${spec.tag}: probe_${probe.status}`);
-        continue;
-      }
-
-      const cleanMime = (best.mimeType || "audio/mp4").split(";")[0].trim();
-      const kbps = Math.round((best.averageBitrate || best.bitrate || 128000) / 1000);
-      const codec = cleanMime.includes("mp4") ? "AAC" : cleanMime.includes("webm") ? "Opus" : "Audio";
-      attempts.push(`${spec.tag}: ok_${probe.status}`);
-      return {
-        url: best.url,
-        mimeType: cleanMime,
-        ua: spec.ua,
-        source: spec.tag,
-        qualityLabel: `${codec} · ${Math.min(kbps, 320)} kbps`,
-        durationSec: Number.parseInt(data?.videoDetails?.lengthSeconds || "0", 10) || 0,
-      };
-    } catch (e) {
-      attempts.push(`${spec.tag}: exc_${e?.message?.slice(0, 24) || "err"}`);
-    }
-  }
-  return null;
+  return raceFirst(
+    CLIENTS.map(async (spec, i) => {
+      if (i > 0) await sleep(i * 300);
+      return resolveWithClient(spec, videoId, preferMp4, authHeaders, attempts, pinItag);
+    })
+  );
 }
 
-async function resolveWithPiped(videoId, preferMp4, attempts) {
-  for (const base of PIPED_INSTANCES) {
+async function tryPiped(base, videoId, preferMp4, attempts) {
+  const host = new URL(base).host;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    let resp;
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 4500);
-      const resp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
+      resp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
         headers: { Accept: "application/json" },
         signal: ctrl.signal,
       });
-      clearTimeout(timer);
-      if (!resp.ok) {
-        attempts.push(`piped(${new URL(base).host}): http_${resp.status}`);
-        continue;
-      }
-      const data = await resp.json();
-      const streams = (data.audioStreams || []).filter((s) => s.url);
-      if (!streams.length) {
-        attempts.push(`piped(${new URL(base).host}): empty`);
-        continue;
-      }
-      streams.sort((a, b) => {
-        const aMp4 = (a.mimeType || "").includes("mp4") ? 1 : 0;
-        const bMp4 = (b.mimeType || "").includes("mp4") ? 1 : 0;
-        if (preferMp4 && aMp4 !== bMp4) return bMp4 - aMp4;
-        return (b.bitrate || 0) - (a.bitrate || 0);
-      });
-      const pick = streams[0];
-      const probe = await probeStreamUrl(pick.url, WEB_REMIX_UA);
-      if (!probe.ok) {
-        attempts.push(`piped(${new URL(base).host}): probe_${probe.status}`);
-        continue;
-      }
-      const cleanMime = (pick.mimeType || "audio/mp4").split(";")[0].trim();
-      const kbps = Math.round((pick.bitrate || 128000) / 1000);
-      attempts.push(`piped(${new URL(base).host}): ok_${probe.status}`);
-      return {
-        url: pick.url,
-        mimeType: cleanMime,
-        ua: WEB_REMIX_UA,
-        source: "PIPED",
-        qualityLabel: `${cleanMime.includes("mp4") ? "AAC" : "Opus"} · ${Math.min(kbps, 320)} kbps`,
-        durationSec: Number(data.duration) || 0,
-      };
-    } catch {
-      attempts.push(`piped(${new URL(base).host}): err`);
-    }
+    } finally { clearTimeout(timer); }
+    if (!resp.ok) { attempts.push(`piped(${host}): http_${resp.status}`); return null; }
+    const data = await resp.json();
+    let streams = (data.audioStreams || []).filter((s) => s.url);
+    if (preferMp4) streams = streams.filter((s) => (s.mimeType || "").includes("mp4"));
+    if (!streams.length) { attempts.push(`piped(${host}): empty`); return null; }
+    streams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const pick = streams[0];
+    const probe = await probeStreamUrl(pick.url, WEB_REMIX_UA);
+    if (!probe.ok) { attempts.push(`piped(${host}): probe_${probe.status}`); return null; }
+    const cleanMime = (pick.mimeType || "audio/mp4").split(";")[0].trim();
+    const kbps = Math.round((pick.bitrate || 128000) / 1000);
+    attempts.push(`piped(${host}): ok_${probe.status}`);
+    return {
+      url: pick.url,
+      mimeType: cleanMime,
+      itag: pick.itag || 0,
+      ua: WEB_REMIX_UA,
+      source: "PIPED",
+      qualityLabel: `${cleanMime.includes("mp4") ? "AAC" : "Opus"} · ${Math.min(kbps, 320)} kbps`,
+      durationSec: Number(data.duration) || 0,
+    };
+  } catch {
+    attempts.push(`piped(${host}): err`);
+    return null;
   }
-  return null;
 }
 
-async function resolveWithInvidious(videoId, preferMp4, attempts) {
-  for (const base of INVIDIOUS_INSTANCES) {
+async function tryInvidious(base, videoId, preferMp4, attempts) {
+  const host = new URL(base).host;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    let resp;
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 4500);
-      const resp = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, {
+      resp = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, {
         headers: { Accept: "application/json" },
         signal: ctrl.signal,
       });
-      clearTimeout(timer);
-      if (!resp.ok) {
-        attempts.push(`inv(${new URL(base).host}): http_${resp.status}`);
-        continue;
-      }
-      const data = await resp.json();
-      const fmts = (data.adaptiveFormats || []).filter(
-        (f) => f.url && String(f.type || "").startsWith("audio/")
-      );
-      if (!fmts.length) {
-        attempts.push(`inv(${new URL(base).host}): empty`);
-        continue;
-      }
-      fmts.sort((a, b) => {
-        const aMp4 = String(a.type || "").includes("mp4") ? 1 : 0;
-        const bMp4 = String(b.type || "").includes("mp4") ? 1 : 0;
-        if (preferMp4 && aMp4 !== bMp4) return bMp4 - aMp4;
-        return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
-      });
-      const pick = fmts[0];
-      // Prefer Invidious local proxy URL if direct googlevideo is blocked
-      const proxiedUrl = pick.url.startsWith("/") ? `${base}${pick.url}` : `${base}/latest_version?id=${encodeURIComponent(videoId)}&itag=${encodeURIComponent(pick.itag || "140")}&local=true`;
-      let finalUrl = pick.url;
-      let probe = await probeStreamUrl(finalUrl, WEB_REMIX_UA);
-      if (!probe.ok) {
-        finalUrl = proxiedUrl;
-        probe = await probeStreamUrl(finalUrl, WEB_REMIX_UA);
-      }
-      if (!probe.ok) {
-        attempts.push(`inv(${new URL(base).host}): probe_${probe.status}`);
-        continue;
-      }
-      const cleanMime = String(pick.type || "audio/mp4").split(";")[0].trim();
-      const kbps = Math.round((Number(pick.bitrate) || 128000) / 1000);
-      attempts.push(`inv(${new URL(base).host}): ok_${probe.status}`);
-      return {
-        url: finalUrl,
-        mimeType: cleanMime,
-        ua: WEB_REMIX_UA,
-        source: "INVIDIOUS",
-        qualityLabel: `${cleanMime.includes("mp4") ? "AAC" : "Opus"} · ${Math.min(kbps, 320)} kbps`,
-        durationSec: Number(data.lengthSeconds) || 0,
-      };
-    } catch {
-      attempts.push(`inv(${new URL(base).host}): err`);
+    } finally { clearTimeout(timer); }
+    if (!resp.ok) { attempts.push(`inv(${host}): http_${resp.status}`); return null; }
+    const data = await resp.json();
+    let fmts = (data.adaptiveFormats || []).filter(
+      (f) => f.url && String(f.type || "").startsWith("audio/")
+    );
+    if (preferMp4) fmts = fmts.filter((f) => String(f.type || "").includes("mp4"));
+    if (!fmts.length) { attempts.push(`inv(${host}): empty`); return null; }
+    fmts.sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+    const pick = fmts[0];
+    const proxiedUrl = pick.url.startsWith("/")
+      ? `${base}${pick.url}`
+      : `${base}/latest_version?id=${encodeURIComponent(videoId)}&itag=${encodeURIComponent(pick.itag || "140")}&local=true`;
+    let finalUrl = pick.url.startsWith("/") ? proxiedUrl : pick.url;
+    let probe = await probeStreamUrl(finalUrl, WEB_REMIX_UA);
+    if (!probe.ok && finalUrl !== proxiedUrl) {
+      finalUrl = proxiedUrl;
+      probe = await probeStreamUrl(finalUrl, WEB_REMIX_UA);
     }
+    if (!probe.ok) { attempts.push(`inv(${host}): probe_${probe.status}`); return null; }
+    const cleanMime = String(pick.type || "audio/mp4").split(";")[0].trim();
+    const kbps = Math.round((Number(pick.bitrate) || 128000) / 1000);
+    attempts.push(`inv(${host}): ok_${probe.status}`);
+    return {
+      url: finalUrl,
+      mimeType: cleanMime,
+      itag: Number(pick.itag) || 0,
+      ua: WEB_REMIX_UA,
+      source: "INVIDIOUS",
+      qualityLabel: `${cleanMime.includes("mp4") ? "AAC" : "Opus"} · ${Math.min(kbps, 320)} kbps`,
+      durationSec: Number(data.lengthSeconds) || 0,
+    };
+  } catch {
+    attempts.push(`inv(${host}): err`);
+    return null;
   }
-  return null;
 }
+
+// Third-party fallbacks are all raced together; first verified stream wins.
+function resolveWithFallbacks(videoId, preferMp4, attempts) {
+  return raceFirst([
+    ...PIPED_INSTANCES.map((b) => tryPiped(b, videoId, preferMp4, attempts)),
+    ...INVIDIOUS_INSTANCES.map((b) => tryInvidious(b, videoId, preferMp4, attempts)),
+  ]);
+}
+
+// Safari fires several Range requests at once for one track. Share a single resolve between them
+// instead of letting each one hit YouTube separately (this was a major source of long buffering).
+const INFLIGHT = new Map();
+const STREAM_CACHE_SECONDS = 1500;
 
 async function resolveAudioStream(videoId, preferMp4, requestUrl, cookie = "", bypassCache = false) {
+  const key = `${videoId}|${preferMp4 ? 1 : 0}|${bypassCache ? 1 : 0}`;
+  const existing = INFLIGHT.get(key);
+  if (existing) return existing;
+  const job = doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache).finally(() => {
+    INFLIGHT.delete(key);
+  });
+  INFLIGHT.set(key, job);
+  return job;
+}
+
+async function doResolve(videoId, preferMp4, requestUrl, cookie, bypassCache) {
   const cache = caches.default;
   const cacheKey = new Request(
-    `${new URL(requestUrl).origin}/__opus_stream_v2/${videoId}?mp4=${preferMp4 ? "1" : "0"}`
+    `${new URL(requestUrl).origin}/__opus_stream_v3/${videoId}?mp4=${preferMp4 ? "1" : "0"}`
   );
-  if (!bypassCache) {
+  let pinItag = 0;
+  try {
     const cached = await cache.match(cacheKey);
     if (cached) {
-      try {
-        const parsed = await cached.json();
-        return { resolved: parsed, attempts: [`cache:${parsed.source || "hit"}`] };
-      } catch {}
+      const parsed = await cached.json();
+      if (!bypassCache) return { resolved: parsed, attempts: [`cache:${parsed.source || "hit"}`] };
+      pinItag = parsed.itag || 0;
     }
-  }
+  } catch {}
 
   const attempts = [];
-  let resolved = await resolveWithInnerTube(videoId, preferMp4, cookie, attempts);
-  if (!resolved) {
-    resolved = await resolveWithPiped(videoId, preferMp4, attempts);
-  }
-  if (!resolved) {
-    resolved = await resolveWithInvidious(videoId, preferMp4, attempts);
-  }
+  let resolved = await resolveWithInnerTube(videoId, preferMp4, cookie, attempts, pinItag);
+  if (!resolved) resolved = await resolveWithFallbacks(videoId, preferMp4, attempts);
   if (resolved) {
-    await cache.put(
-      cacheKey,
-      new Response(JSON.stringify(resolved), {
-        headers: {
-          "Content-Type": "application/json",
-          "Cache-Control": "public, max-age=300",
-        },
-      })
-    );
+    try {
+      await cache.put(
+        cacheKey,
+        new Response(JSON.stringify(resolved), {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": `public, max-age=${STREAM_CACHE_SECONDS}`,
+          },
+        })
+      );
+    } catch {}
   }
   return { resolved, attempts };
 }
@@ -467,36 +470,54 @@ export async function onRequestGet({ request }) {
   }
 
   const rangeHeader = request.headers.get("Range");
-  const upstreamHeaders = {
-    "User-Agent": resolved.ua,
-    Accept: "*/*",
-  };
-  if (rangeHeader) {
-    upstreamHeaders.Range = rangeHeader;
+  const CHUNK = 8 * 1024 * 1024;
+
+  // googlevideo throttles or rejects very large/open-ended ranges ("bytes=0-"). Ask for bounded
+  // chunks and answer with a correct 206 so Safari simply requests the next chunk as it needs it.
+  let upstreamRange = rangeHeader;
+  const m = rangeHeader && rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+  if (m) {
+    const start = Number(m[1]);
+    const end = m[2] === "" ? Infinity : Number(m[2]);
+    if (end - start + 1 > CHUNK) upstreamRange = `bytes=${start}-${start + CHUNK - 1}`;
   }
 
-  let activeResolved = resolved;
-  const fetchStream = async (target, headers) => {
+  const fetchStream = async (r) => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      return await fetch(target, { headers, signal: controller.signal });
+      return await fetch(r.url, {
+        headers: {
+          "User-Agent": r.ua,
+          Accept: "*/*",
+          ...(upstreamRange ? { Range: upstreamRange } : {}),
+        },
+        signal: controller.signal,
+      });
     } finally {
       clearTimeout(timeout);
     }
   };
-  let upstream;
-  try {
-    upstream = await fetchStream(activeResolved.url, upstreamHeaders);
-  } catch (error) {
-    return jsonResponse({ error: error?.name === "AbortError" ? "Upstream stream timed out" : "Upstream stream unavailable" }, 504, {
-      "Cache-Control": "no-store",
-    });
-  }
-  if (upstream.status === 403 || upstream.status === 410) {
+
+  let activeResolved = resolved;
+  let upstream = null;
+  let lastError = "Upstream stream unavailable";
+  // Try the cached URL first; on 403/410/5xx/timeout re-resolve once and retry.
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await upstream.body?.cancel();
-    } catch {}
+      upstream = await fetchStream(activeResolved);
+    } catch (error) {
+      upstream = null;
+      lastError = error?.name === "AbortError" ? "Upstream stream timed out" : "Upstream stream unavailable";
+    }
+    const retryable = !upstream || [403, 404, 410, 429].includes(upstream.status) || upstream.status >= 500;
+    if (!retryable) break;
+    if (upstream) {
+      lastError = `Upstream HTTP ${upstream.status}`;
+      try { await upstream.body?.cancel(); } catch {}
+      upstream = null;
+    }
+    if (attempt === 1) break;
     const freshRes = await resolveAudioStream(videoId, preferMp4, request.url, cookie, true);
     if (!freshRes.resolved) {
       return jsonResponse({ error: "Stream refresh failed", attempts: freshRes.attempts }, 502, {
@@ -504,31 +525,23 @@ export async function onRequestGet({ request }) {
       });
     }
     activeResolved = freshRes.resolved;
-    try {
-      upstream = await fetchStream(activeResolved.url, {
-        "User-Agent": activeResolved.ua,
-        Accept: "*/*",
-        ...(rangeHeader ? { Range: rangeHeader } : {}),
-      });
-    } catch {
-      return jsonResponse({ error: "Refreshed stream timed out" }, 504, { "Cache-Control": "no-store" });
-    }
   }
 
-  if (upstream.status >= 400) {
-    try {
-      await upstream.body?.cancel();
-    } catch {}
-    return jsonResponse({ error: `Upstream HTTP ${upstream.status}` }, 502, {
-      "Cache-Control": "no-store",
-    });
+  if (!upstream) {
+    return jsonResponse({ error: lastError }, 504, { "Cache-Control": "no-store" });
+  }
+  if (upstream.status >= 400 && upstream.status !== 416) {
+    try { await upstream.body?.cancel(); } catch {}
+    return jsonResponse({ error: `Upstream HTTP ${upstream.status}` }, 502, { "Cache-Control": "no-store" });
   }
 
   const outHeaders = new Headers(CORS_HEADERS);
   outHeaders.set("Content-Type", activeResolved.mimeType || upstream.headers.get("Content-Type") || "audio/mp4");
   outHeaders.set("Accept-Ranges", "bytes");
-  outHeaders.set("Cache-Control", "private, max-age=1800");
+  // No browser caching of media ranges: cached partial 206s were being replayed after seeks/track changes.
+  outHeaders.set("Cache-Control", "private, no-cache, max-age=0");
   outHeaders.set("Vary", "Range");
+  outHeaders.set("Access-Control-Expose-Headers", "X-Opus-Quality, X-Opus-Source, Content-Range, Content-Length");
   outHeaders.set("X-Opus-Quality", activeResolved.qualityLabel);
   if (activeResolved.source) outHeaders.set("X-Opus-Source", activeResolved.source);
 

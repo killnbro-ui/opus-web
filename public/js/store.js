@@ -6,7 +6,7 @@ export const DEFAULT_SETTINGS = {
   themeMode: "dark", // "dark" | "amoled" | "light" | "pink"
   accentHex: "#FFFFFF",
   playerStyle: "blur", // "blur" | "adaptive" | "classic"
-  crossfadeSeconds: 5,
+  crossfadeSeconds: 0,
   liquidGlass: true,
   lyricsEnabled: true,
   autoRadio: true,

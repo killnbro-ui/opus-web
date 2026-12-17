@@ -753,14 +753,6 @@ function renderMain() {
         <h3 class="settings-group-title">Playback</h3>
         <div class="setting-row">
           <div>
-            <div class="setting-label">Crossfade (${s.crossfadeSeconds}s)</div>
-            <div class="setting-desc">${IS_IOS ? "iOS Safari controls volume via hardware; locked iPhone uses instant pre-warmed track handoff." : "Spotify-style dual-deck smoothstep overlap between tracks."}</div>
-          </div>
-          <button class="pill-action glass" data-reset="crossfadeSeconds">Reset</button>
-        </div>
-        <input id="cfRange" type="range" min="0" max="12" value="${s.crossfadeSeconds}" style="width:100%;margin-bottom:8px" />
-        <div class="setting-row">
-          <div>
             <div class="setting-label">Infinite Radio Queue</div>
             <div class="setting-desc">Automatically queues similar tracks so music keeps playing while locked.</div>
           </div>
@@ -825,12 +817,6 @@ function renderMain() {
         showToast("Reset to default");
       })
     );
-    const cf = main.querySelector("#cfRange");
-    cf.addEventListener("change", () => {
-      store.updateSettings({ crossfadeSeconds: Number(cf.value) });
-      renderMain();
-      showToast(`Crossfade: ${cf.value}s`);
-    });
     const setConn = main.querySelector("#setConnectYtmBtn");
     if (setConn) setConn.addEventListener("click", openYtmLoginModal);
     const setReconn = main.querySelector("#setReconnectYtmBtn");
@@ -1018,9 +1004,16 @@ async function loadLyricsForCurrent() {
     const params = new URLSearchParams({
       title: t.title || "",
       artist: t.channel || "",
-      duration: String(Math.round(t.durationSec || 0)),
+      duration: String(Math.round(t.durationSec || engine.duration || 0)),
     });
-    const resp = await fetch(`/api/lyrics?${params.toString()}`);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    let resp;
+    try {
+      resp = await fetch(`/api/lyrics?${params.toString()}`, { signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     const data = resp.ok ? await resp.json() : { lines: [] };
     if (uiState.lyricsTrackId === t.id) {
       uiState.lyricsLines = data.lines || [];

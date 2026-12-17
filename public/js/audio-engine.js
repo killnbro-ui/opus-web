@@ -40,6 +40,8 @@ export class OpusAudioEngine {
     this.radioLoading = false;
     this.playRequestId = 0;
     this.errorRetrying = false;
+    this.bufferingSince = 0;
+    this.stallSkipped = null;
 
     this.sleepTimerEndMs = 0;
     this.sleepInterval = null;
@@ -99,14 +101,25 @@ export class OpusAudioEngine {
     return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}`;
   }
 
+  setBuffering(on) {
+    if (on && !this.isBuffering) this.bufferingSince = Date.now();
+    if (!on) this.bufferingSince = 0;
+    this.isBuffering = on;
+  }
+
   bindDeckEvents(deck) {
     deck.addEventListener("playing", () => {
       if (deck !== this.activeDeck) return;
       if (deck.muted) deck.muted = false;
-      this.isBuffering = false;
+      this.setBuffering(false);
       this.consecutiveErrors = 0;
       this.retriedTrackId = null;
       this.updateMediaSessionState();
+      this.emit();
+    });
+    deck.addEventListener("canplay", () => {
+      if (deck !== this.activeDeck) return;
+      if (!deck.paused) this.setBuffering(false);
       this.emit();
     });
     deck.addEventListener("pause", () => {
@@ -116,8 +129,12 @@ export class OpusAudioEngine {
     });
     deck.addEventListener("waiting", () => {
       if (deck !== this.activeDeck) return;
-      this.isBuffering = true;
+      this.setBuffering(true);
       this.emit();
+    });
+    deck.addEventListener("stalled", () => {
+      if (deck !== this.activeDeck || deck.paused) return;
+      this.setBuffering(true);
     });
     deck.addEventListener("loadedmetadata", () => {
       if (deck !== this.activeDeck) return;
@@ -129,49 +146,90 @@ export class OpusAudioEngine {
       if (this.crossfading) return;
       this.handleTrackEnded();
     });
-    deck.addEventListener("error", async () => {
-      if (deck !== this.activeDeck || !this.currentTrack || this.errorRetrying) return;
+    deck.addEventListener("error", () => {
+      if (deck !== this.activeDeck || !this.currentTrack) return;
+      this.recoverCurrent("error");
+    });
+  }
+
+  checkSilentPlayback() {
+    const deck = this.activeDeck;
+    const decoded = deck.webkitAudioDecodedByteCount;
+    if (typeof decoded !== "number" || this.errorRetrying) return;
+    const now = Date.now();
+    const id = this.currentTrack?.id;
+    const w = this.silenceWatch;
+    if (!w || w.id !== id || decoded !== w.decoded) {
+      this.silenceWatch = { id, decoded, since: now, time: deck.currentTime };
+      return;
+    }
+    // Same decoded count for 5s while the clock moved >3s = audio pipeline died (iOS session loss, bad segment).
+    if (now - w.since > 5000 && deck.currentTime - w.time > 3 && !deck.paused) {
+      this.silenceWatch = null;
       const track = this.currentTrack;
-      const requestId = this.playRequestId;
-      this.isBuffering = false;
+      const resumeAt = deck.currentTime;
+      deck.pause();
+      deck.src = `${this.streamUrlFor(track)}&reload=${now}`;
+      deck.addEventListener("loadedmetadata", () => { try { deck.currentTime = resumeAt; } catch {} }, { once: true });
+      this.setBuffering(true);
+      deck.play().catch(() => this.setBuffering(false));
+    }
+  }
 
-      if (!track.isLocal && this.retriedTrackId !== track.id) {
-        this.retriedTrackId = track.id;
-        this.errorRetrying = true;
-        try {
-          const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
-          const resp = await fetch("/api/stream", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
-            },
-            body: JSON.stringify({ id: track.id, prefer: "mp4", refresh: true }),
-          });
-          if (resp.ok && requestId === this.playRequestId && this.currentTrack?.id === track.id) {
-            const target = this.activeDeck;
-            target.pause();
-            // Replace the source directly; do not force an empty-source reload.
-            target.src = `${this.streamUrlFor(track)}&refresh=${Date.now()}`;
-            await target.play();
-            return;
+  // Re-resolve the stream on the edge and resume from the same position. Used for both media
+  // errors and stalls. Falls through to "skip to next" only after one refresh attempt failed.
+  async recoverCurrent(reason) {
+    if (this.errorRetrying) return;
+    const track = this.currentTrack;
+    if (!track) return;
+    const requestId = this.playRequestId;
+    const still = () => requestId === this.playRequestId && this.currentTrack?.id === track.id;
+    this.setBuffering(false);
+
+    if (!track.isLocal && this.retriedTrackId !== track.id) {
+      this.retriedTrackId = track.id;
+      this.errorRetrying = true;
+      this.setBuffering(true);
+      try {
+        const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
+        const resp = await fetch("/api/stream", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
+          },
+          body: JSON.stringify({ id: track.id, prefer: "mp4", refresh: true }),
+        });
+        if (resp.ok && still()) {
+          const target = this.activeDeck;
+          const resumeAt = Number.isFinite(target.currentTime) ? target.currentTime : 0;
+          target.pause();
+          target.src = `${this.streamUrlFor(track)}&refresh=${Date.now()}`;
+          if (resumeAt > 1) {
+            target.addEventListener(
+              "loadedmetadata",
+              () => { try { target.currentTime = resumeAt; } catch {} },
+              { once: true }
+            );
           }
-        } catch {}
-        finally { this.errorRetrying = false; }
-      }
+          this.bufferingSince = Date.now();
+          await target.play();
+          return;
+        }
+      } catch {}
+      finally { this.errorRetrying = false; }
+    }
 
-      if (requestId !== this.playRequestId || this.currentTrack?.id !== track.id) return;
-      this.consecutiveErrors += 1;
-      if (this.consecutiveErrors <= 2 && this.hasNext()) {
-        this.onToast("Stream unavailable — trying next track");
-        setTimeout(() => {
-          if (requestId === this.playRequestId && this.currentTrack?.id === track.id) this.playNext();
-        }, 500);
-      } else {
-        this.onToast("This stream is unavailable. Try another track or reconnect YouTube Music in Settings.");
-      }
-      this.emit();
-    });;
+    if (!still()) return;
+    this.setBuffering(false);
+    this.consecutiveErrors += 1;
+    if (this.consecutiveErrors <= 2 && this.hasNext()) {
+      this.onToast("Stream unavailable — trying next track");
+      setTimeout(() => { if (still()) this.playNext(); }, 500);
+    } else {
+      this.onToast("This stream is unavailable. Try another track or reconnect YouTube Music in Settings.");
+    }
+    this.emit();
   }
 
   setupMediaSession() {
@@ -265,7 +323,8 @@ export class OpusAudioEngine {
 
     this.store.addHistory(activeTrack);
     this.store.setQueueSnapshot(this.queue, this.queueIndex);
-    this.isBuffering = true;
+    this.setBuffering(true);
+    this.retriedTrackId = null;
     this.prefetchedId = null;
     this.updateMediaSessionMetadata(activeTrack);
     this.emit(true);
@@ -287,7 +346,7 @@ export class OpusAudioEngine {
             }
           })
           .catch(() => {});
-      }, 900);
+      }, 3000);
     }
 
     // Reuse the SAME activeDeck so iOS Safari keeps playing even when minimized/locked
@@ -303,7 +362,7 @@ export class OpusAudioEngine {
       await deck.play();
     } catch (error) {
       if (requestId === this.playRequestId) {
-        this.isBuffering = false;
+        this.setBuffering(false);
         if (error?.name === "NotAllowedError") this.onToast("Tap Play to start audio.");
         else this.onToast("Unable to start this track. Try again.");
       }
@@ -474,7 +533,7 @@ export class OpusAudioEngine {
   }
 
   cancelCrossfade() {
-    if (this.crossfadeRaf) cancelAnimationFrame(this.crossfadeRaf);
+    if (this.crossfadeRaf) clearInterval(this.crossfadeRaf);
     this.crossfadeRaf = null;
     this.crossfading = false;
     this.crossfadeTargetId = null;
@@ -519,25 +578,23 @@ export class OpusAudioEngine {
 
     const fadeMs = Math.max(1000, fadeSec * 1000);
     const t0 = performance.now();
-
-    const step = (now) => {
-      if (!this.crossfading) return;
-      const p = Math.min(1, (now - t0) / fadeMs);
+    const finish = () => {
+      clearInterval(this.crossfadeRaf);
+      outgoing.pause();
+      outgoing.volume = 1;
+      incoming.volume = 1;
+      this.crossfading = false;
+      this.crossfadeTargetId = null;
+      this.crossfadeRaf = null;
+    };
+    this.crossfadeRaf = setInterval(() => {
+      if (!this.crossfading) return clearInterval(this.crossfadeRaf);
+      const p = Math.min(1, (performance.now() - t0) / fadeMs);
       const eased = p * p * (3 - 2 * p);
       outgoing.volume = Math.max(0, Math.min(1, Math.cos((eased * Math.PI) / 2)));
       incoming.volume = Math.max(0, Math.min(1, Math.sin((eased * Math.PI) / 2)));
-      if (p < 1 && !incoming.paused) {
-        this.crossfadeRaf = requestAnimationFrame(step);
-      } else {
-        outgoing.pause();
-        outgoing.volume = 1;
-        incoming.volume = 1;
-        this.crossfading = false;
-        this.crossfadeTargetId = null;
-        this.crossfadeRaf = null;
-      }
-    };
-    this.crossfadeRaf = requestAnimationFrame(step);
+      if (p >= 1 || incoming.paused) finish();
+    }, 50);
   }
 
   setSleepTimer(minutes) {
@@ -564,6 +621,24 @@ export class OpusAudioEngine {
         this.onToast("Sleep timer paused playback");
       }
 
+      // Stall watchdog: stuck buffering too long -> refresh the stream once, then give up and skip.
+      if (this.isBuffering && this.bufferingSince && !this.errorRetrying) {
+        const stuckFor = Date.now() - this.bufferingSince;
+        if (stuckFor > 12000 && this.activeDeck.src) {
+          this.bufferingSince = Date.now();
+          this.recoverCurrent("stall");
+        }
+      }
+
+      // Guard: a finished/cancelled fade must never leave the playing deck quiet.
+      if (!this.crossfading) {
+        if (this.activeDeck.volume !== 1) this.activeDeck.volume = 1;
+        if (this.activeDeck.muted) this.activeDeck.muted = false;
+      }
+
+      // Silent-playback watchdog: currentTime advances but WebKit decodes no new audio bytes.
+      if (this.isPlaying && !this.isBuffering && tickCount % 4 === 0) this.checkSilentPlayback();
+
       if (this.isPlaying) {
         const dur = this.duration;
         const pos = this.currentTime;
@@ -572,22 +647,6 @@ export class OpusAudioEngine {
         const nextIdx = this.getNextIndex();
         if (nextIdx >= 0 && remaining <= 18) {
           this.prewarmNextTrack(this.queue[nextIdx]);
-        }
-
-        // True dual-deck crossfade on desktop/Android foreground; iOS lock-screen uses seamless single-deck handoff
-        const cfSec = this.store.state.settings.crossfadeSeconds || 0;
-        if (
-          !IS_IOS &&
-          document.visibilityState === "visible" &&
-          cfSec > 0 &&
-          !this.crossfading &&
-          this.repeatMode !== "one" &&
-          nextIdx >= 0 &&
-          dur > cfSec + 4 &&
-          remaining > 0.3 &&
-          remaining <= cfSec
-        ) {
-          this.startDesktopCrossfade(nextIdx, cfSec);
         }
 
         if (tickCount % 20 === 0) {

@@ -43,3 +43,12 @@ Then open `http://localhost:8788` in your browser.
 - Removed forced empty-source `load()` cycles during track changes and stream refresh retries.
 - Increased the browser-private stream cache lifetime to 30 minutes; retained `Vary: Range`.
 - These are code-level fixes; background/lock-screen behavior still requires testing on physical iOS Safari devices.
+
+
+## v1.3 playback & lyrics reliability fixes
+- Stream resolution races all InnerTube clients in parallel (staggered), then all Piped/Invidious mirrors in parallel, instead of trying ~12 providers one after another (worst case was well over a minute of "buffering").
+- Concurrent Range requests for one track share a single resolve (in-flight de-dupe); stream URL cache lifetime raised to 25 min, with automatic re-resolve on 403/404/410/429/5xx/timeout.
+- Open-ended `Range: bytes=N-` requests are converted to bounded 8 MB upstream chunks (googlevideo throttles/rejects huge ranges) and answered as correct 206s.
+- MP4/AAC is now strict when requested: WebM/Opus is never served to Safari (it caused "playing" with no sound). A refresh keeps the same itag so byte ranges stay consistent.
+- Client: stall watchdog (12 s) refreshes the stream and resumes at the same position, then skips; `canplay`/`stalled` handled so the buffering state no longer sticks.
+- Lyrics: LRCLIB exact `/get` first, parallel search fallback, per-request timeouts, real edge caching, 9 s client timeout.
