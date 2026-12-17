@@ -243,16 +243,17 @@ export class OpusAudioEngine {
     if (!still()) return;
     this.setBuffering(false);
     this.consecutiveErrors += 1;
+    let why = "";
+    try {
+      const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, { headers: { Range: "bytes=0-1" } });
+      if (!r.ok) why = ` [${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 110)}]`;
+      else why = ` [server OK ${r.status} ${r.headers.get("Content-Type") || ""}; browser could not play it]`;
+    } catch { why = " [network error]"; }
+    if (!still()) return;
     if (this.consecutiveErrors <= 2 && this.hasNext()) {
-      this.onToast("Stream unavailable — trying next track");
-      setTimeout(() => { if (still()) this.playNext(); }, 500);
+      this.onToast(`Stream unavailable${why} — trying next track`);
+      setTimeout(() => { if (still()) this.playNext(); }, 3500);
     } else {
-      let why = "";
-      try {
-        const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, { headers: { Range: "bytes=0-1" } });
-        if (!r.ok) why = ` (${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 90)})`;
-        else why = " (server OK; browser could not play it)";
-      } catch { why = " (network error)"; }
       this.onToast(`This stream is unavailable${why}`);
     }
     this.emit();
@@ -659,7 +660,7 @@ export class OpusAudioEngine {
       // Stall watchdog: stuck buffering too long -> refresh the stream once, then give up and skip.
       if (this.isBuffering && this.bufferingSince && !this.errorRetrying) {
         const stuckFor = Date.now() - this.bufferingSince;
-        if (stuckFor > 12000 && this.activeDeck.src) {
+        if (stuckFor > 25000 && this.activeDeck.src) {
           this.bufferingSince = Date.now();
           this.recoverCurrent("stall");
         }
