@@ -41,6 +41,9 @@ export class OpusAudioEngine {
     this.playRequestId = 0;
     this.errorRetrying = false;
     this.bufferingSince = 0;
+    this.webmFallback = new Set();
+    this.metaDuration = null;
+    this.endHandledFor = null;
     this.stallSkipped = null;
 
     this.sleepTimerEndMs = 0;
@@ -88,16 +91,32 @@ export class OpusAudioEngine {
     return Number.isFinite(this.activeDeck.currentTime) ? this.activeDeck.currentTime : 0;
   }
 
+  // YouTube's fragmented MP4 audio sometimes reports a wrong (often ~2x) duration in Safari, so the
+  // clock keeps running in silence after the audio has ended. Trust the catalogue/stream-meta length
+  // whenever the element disagrees noticeably.
+  get knownDuration() {
+    const t = this.currentTrack;
+    if (!t) return 0;
+    if (t.durationSec > 0) return t.durationSec;
+    if (t.isLocal) return 0;
+    return this.metaDuration?.id === t.id ? this.metaDuration.sec : 0;
+  }
+
   get duration() {
     const d = this.activeDeck.duration;
-    if (Number.isFinite(d) && d > 0) return d;
-    return this.currentTrack?.durationSec || 0;
+    const known = this.knownDuration;
+    if (Number.isFinite(d) && d > 0) {
+      if (known > 0 && Math.abs(d - known) > Math.max(8, known * 0.08)) return known;
+      return d;
+    }
+    return known;
   }
 
   streamUrlFor(track) {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
-    const prefer = IS_IOS ? "mp4" : "mp4";
+    // iOS must stay on AAC/MP4. Desktop browsers can fall back to WebM/Opus for tracks with no MP4.
+    const prefer = !IS_IOS && this.webmFallback?.has(track.id) ? "webm" : "mp4";
     return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}`;
   }
 
@@ -190,6 +209,7 @@ export class OpusAudioEngine {
       this.retriedTrackId = track.id;
       this.errorRetrying = true;
       this.setBuffering(true);
+      if (!IS_IOS) this.webmFallback.add(track.id);
       try {
         const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
         const resp = await fetch("/api/stream", {
@@ -198,7 +218,7 @@ export class OpusAudioEngine {
             "Content-Type": "application/json",
             ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
           },
-          body: JSON.stringify({ id: track.id, prefer: "mp4", refresh: true }),
+          body: JSON.stringify({ id: track.id, prefer: this.webmFallback.has(track.id) ? "webm" : "mp4", refresh: true }),
         });
         if (resp.ok && still()) {
           const target = this.activeDeck;
@@ -324,6 +344,7 @@ export class OpusAudioEngine {
     this.store.addHistory(activeTrack);
     this.store.setQueueSnapshot(this.queue, this.queueIndex);
     this.setBuffering(true);
+    this.endHandledFor = null;
     this.retriedTrackId = null;
     this.prefetchedId = null;
     this.updateMediaSessionMetadata(activeTrack);
@@ -341,7 +362,7 @@ export class OpusAudioEngine {
           .then((m) => {
             if (m?.qualityLabel && this.currentTrack?.id === tid) {
               this.qualityLabel = m.qualityLabel;
-              if (m.durationSec && !activeTrack.durationSec) activeTrack.durationSec = m.durationSec;
+              if (m.durationSec) this.metaDuration = { id: tid, sec: m.durationSec };
               this.emit();
             }
           })
@@ -362,9 +383,13 @@ export class OpusAudioEngine {
       await deck.play();
     } catch (error) {
       if (requestId === this.playRequestId) {
-        this.setBuffering(false);
-        if (error?.name === "NotAllowedError") this.onToast("Tap Play to start audio.");
-        else this.onToast("Unable to start this track. Try again.");
+        if (error?.name === "NotAllowedError") {
+          this.setBuffering(false);
+          this.onToast("Tap Play to start audio.");
+        } else if (error?.name !== "AbortError") {
+          // Stream failed to start (e.g. 502 / unsupported format): refresh once, then skip.
+          this.recoverCurrent("start");
+        }
       }
     }
     if (requestId !== this.playRequestId) return;
@@ -450,6 +475,7 @@ export class OpusAudioEngine {
 
   async handleTrackEnded() {
     if (this.repeatMode === "one" && this.currentTrack) {
+      this.endHandledFor = null;
       this.activeDeck.currentTime = 0;
       try {
         await this.activeDeck.play();
@@ -459,6 +485,9 @@ export class OpusAudioEngine {
     if (this.hasNext()) {
       await this.playNext();
     } else {
+      // Queue finished: stop instead of running a silent clock past the end of the audio.
+      this.activeDeck.pause();
+      this.updateMediaSessionState();
       this.emit();
     }
   }
@@ -642,6 +671,14 @@ export class OpusAudioEngine {
       if (this.isPlaying) {
         const dur = this.duration;
         const pos = this.currentTime;
+
+        // Real end of audio: the element may never fire "ended" when its container duration is wrong.
+        const kd = this.knownDuration;
+        if (kd > 20 && pos >= kd - 0.3 && this.endHandledFor !== this.currentTrack.id) {
+          this.endHandledFor = this.currentTrack.id;
+          this.handleTrackEnded();
+          return;
+        }
         const remaining = dur > 0 ? dur - pos : 999;
 
         const nextIdx = this.getNextIndex();
