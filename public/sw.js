@@ -1,4 +1,4 @@
-const CACHE_NAME = "opus-web-shell-v3";
+const CACHE_NAME = "opus-web-shell-v4";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

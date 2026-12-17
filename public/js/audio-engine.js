@@ -30,6 +30,8 @@ export class OpusAudioEngine {
     this.repeatMode = "off"; // "off" | "all" | "one"
     this.qualityLabel = "AAC · 128 kbps";
     this.isBuffering = false;
+    this.consecutiveErrors = 0;
+    this.retriedTrackId = null;
 
     this.prefetchedId = null;
     this.crossfading = false;
@@ -115,6 +117,8 @@ export class OpusAudioEngine {
       if (deck !== this.activeDeck) return;
       if (deck.muted) deck.muted = false;
       this.isBuffering = false;
+      this.consecutiveErrors = 0;
+      this.retriedTrackId = null;
       this.updateMediaSessionState();
       this.emit();
     });
@@ -138,12 +142,41 @@ export class OpusAudioEngine {
       if (this.crossfading) return;
       this.handleTrackEnded();
     });
-    deck.addEventListener("error", () => {
+    deck.addEventListener("error", async () => {
       if (deck !== this.activeDeck || !this.currentTrack) return;
+      const track = this.currentTrack;
       this.isBuffering = false;
-      this.onToast("Stream hiccup — skipping to next track");
-      if (this.hasNext()) {
-        setTimeout(() => this.playNext(), 600);
+
+      // Retry once via POST /api/stream refresh (passes YTM cookie if signed in) before skipping
+      if (!track.isLocal && this.retriedTrackId !== track.id) {
+        this.retriedTrackId = track.id;
+        try {
+          const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
+          const resp = await fetch("/api/stream", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
+            },
+            body: JSON.stringify({ id: track.id, prefer: "mp4", refresh: true }),
+          });
+          if (resp.ok && this.currentTrack?.id === track.id) {
+            this.activeDeck.muted = false;
+            this.activeDeck.volume = 1;
+            this.activeDeck.src = `${this.streamUrlFor(track)}&r=${Date.now()}`;
+            await this.activeDeck.play().catch(() => {});
+            this.emit();
+            return;
+          }
+        } catch {}
+      }
+
+      this.consecutiveErrors += 1;
+      if (this.consecutiveErrors <= 2 && this.hasNext()) {
+        this.onToast("Stream unavailable — trying next track");
+        setTimeout(() => this.playNext(), 800);
+      } else {
+        this.onToast("Audio stream blocked by YouTube on this edge — try connecting YouTube Music in Settings");
       }
       this.emit();
     });
@@ -259,11 +292,20 @@ export class OpusAudioEngine {
       this.qualityLabel = "Local Audio";
     }
 
+    // If user is signed in to YouTube Music, warm stream metadata with their cookie first
+    const ytmCookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
+    if (!activeTrack.isLocal && ytmCookie) {
+      fetch("/api/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-YTM-Cookie": ytmCookie },
+        body: JSON.stringify({ id: activeTrack.id, prefer: "mp4" }),
+      }).catch(() => {});
+    }
+
     // Reuse the SAME activeDeck so iOS Safari keeps playing even when minimized/locked
     this.activeDeck.muted = false;
     this.activeDeck.volume = 1;
     this.activeDeck.src = this.streamUrlFor(activeTrack);
-    this.activeDeck.load();
     this.activeDeck.muted = false;
     this.activeDeck.volume = 1;
     try {
