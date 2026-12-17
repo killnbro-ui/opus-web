@@ -1,16 +1,17 @@
-// iOS Lock-Screen & Background Audio Engine for Opus Web
-// - Uses native HTML5 <audio playsinline> (survives Safari minimize + iPhone screen lock!)
-// - Unlocks both decks on first user gesture via silent WAV priming
+// Single-Deck iOS Lock-Screen & Background Audio Engine for Opus Web v2.0
+// - Pure single <audio playsinline> element attached to document.body (single-deck, zero audio-session conflicts)
+// - Plays verified AAC/MP4 immediately with HTTP Range streaming (never downloads full track upfront)
+// - Fast startup watchdog (8s) + mid-playback stall watchdog (12s) + silent-playback watchdog (5s)
+// - Ordered recovery: 1) refresh normal stream URL -> 2) controlled Blob fallback (<=25MB) -> 3) bounded skip
 // - Full Media Session API metadata, lock-screen artwork, scrubber, and AirPods/Bluetooth controls
-// - Pre-warms next track stream on Cloudflare Edge 15s early so locked track-to-track handoff is instant
-// - Spotify-style 60fps equal-power crossfade on desktop/Android, seamless single-deck handoff when iPhone is locked
-
-const SILENT_WAV =
-  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 export const IS_IOS =
   /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+const STARTUP_TIMEOUT_MS = 8000;
+const STALL_TIMEOUT_MS = 12000;
+const MAX_BLOB_BYTES = 25 * 1024 * 1024;
 
 export class OpusAudioEngine {
   constructor(store, onUpdate, onToast) {
@@ -18,39 +19,34 @@ export class OpusAudioEngine {
     this.onUpdate = onUpdate;
     this.onToast = onToast;
 
-    this.deckA = this.createAudioElement();
-    this.deckB = this.createAudioElement();
-    this.activeDeck = this.deckA;
-    this.spareDeck = this.deckB;
+    this.deck = this.createAudioElement();
 
-    this.unlocked = false;
     this.queue = [];
     this.queueIndex = -1;
     this.shuffle = false;
     this.repeatMode = "off"; // "off" | "all" | "one"
     this.qualityLabel = "AAC · 128 kbps";
     this.isBuffering = false;
+    this.bufferingSince = 0;
+    this.hasStartedTrack = false;
+
     this.consecutiveErrors = 0;
     this.retriedTrackId = null;
-
-    this.prefetchedId = null;
-    this.crossfading = false;
-    this.crossfadeRaf = null;
-    this.crossfadeTargetId = null;
-    this.radioLoading = false;
-    this.playRequestId = 0;
-    this.errorRetrying = false;
-    this.bufferingSince = 0;
+    this.blobTriedId = null;
+    this.blobUrl = null;
     this.webmFallback = new Set();
     this.metaDuration = null;
     this.endHandledFor = null;
-    this.stallSkipped = null;
+    this.prefetchedId = null;
+    this.radioLoading = false;
+    this.playRequestId = 0;
+    this.errorRetrying = false;
+    this.lastMediaError = null;
+    this.silenceWatch = null;
 
     this.sleepTimerEndMs = 0;
-    this.sleepInterval = null;
 
-    this.bindDeckEvents(this.deckA);
-    this.bindDeckEvents(this.deckB);
+    this.bindDeckEvents(this.deck);
     this.setupMediaSession();
     this.startTicker();
   }
@@ -73,10 +69,7 @@ export class OpusAudioEngine {
   }
 
   unlockForIOS() {
-    // On iOS Safari, NEVER play a silent WAV on a second <audio> element —
-    // iOS has a single AVAudioSession per page and a second deck steals/mutes audio focus.
-    // The user tap on a track or Play button already unlocks activeDeck directly.
-    this.unlocked = true;
+    // Single-deck architecture: user gesture on Play / track tap directly unlocks this.deck.
   }
 
   get currentTrack() {
@@ -84,16 +77,13 @@ export class OpusAudioEngine {
   }
 
   get isPlaying() {
-    return !this.activeDeck.paused && !this.activeDeck.ended;
+    return !this.deck.paused && !this.deck.ended;
   }
 
   get currentTime() {
-    return Number.isFinite(this.activeDeck.currentTime) ? this.activeDeck.currentTime : 0;
+    return Number.isFinite(this.deck.currentTime) ? this.deck.currentTime : 0;
   }
 
-  // YouTube's fragmented MP4 audio sometimes reports a wrong (often ~2x) duration in Safari, so the
-  // clock keeps running in silence after the audio has ended. Trust the catalogue/stream-meta length
-  // whenever the element disagrees noticeably.
   get knownDuration() {
     const t = this.currentTrack;
     if (!t) return 0;
@@ -103,7 +93,7 @@ export class OpusAudioEngine {
   }
 
   get duration() {
-    const d = this.activeDeck.duration;
+    const d = this.deck.duration;
     const known = this.knownDuration;
     if (Number.isFinite(d) && d > 0) {
       if (known > 0 && Math.abs(d - known) > Math.max(8, known * 0.08)) return known;
@@ -115,9 +105,8 @@ export class OpusAudioEngine {
   streamUrlFor(track) {
     if (!track) return "";
     if (track.isLocal && track.localUrl) return track.localUrl;
-    // iOS must stay on AAC/MP4. Desktop browsers can fall back to WebM/Opus for tracks with no MP4.
-    const prefer = !IS_IOS && this.webmFallback?.has(track.id) ? "webm" : "mp4";
-    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}`;
+    const prefer = !IS_IOS && this.webmFallback.has(track.id) ? "webm" : "mp4";
+    return `/api/stream?id=${encodeURIComponent(track.id)}&prefer=${prefer}&v=20`;
   }
 
   setBuffering(on) {
@@ -128,52 +117,46 @@ export class OpusAudioEngine {
 
   bindDeckEvents(deck) {
     deck.addEventListener("playing", () => {
-      if (deck !== this.activeDeck) return;
       if (deck.muted) deck.muted = false;
+      if (deck.volume !== 1) deck.volume = 1;
+      this.hasStartedTrack = true;
       this.setBuffering(false);
       this.consecutiveErrors = 0;
-      this.retriedTrackId = null;
       this.updateMediaSessionState();
       this.emit();
     });
     deck.addEventListener("canplay", () => {
-      if (deck !== this.activeDeck) return;
       if (!deck.paused) this.setBuffering(false);
       this.emit();
     });
     deck.addEventListener("pause", () => {
-      if (deck !== this.activeDeck) return;
       this.updateMediaSessionState();
       this.emit();
     });
     deck.addEventListener("waiting", () => {
-      if (deck !== this.activeDeck) return;
       this.setBuffering(true);
       this.emit();
     });
     deck.addEventListener("stalled", () => {
-      if (deck !== this.activeDeck || deck.paused) return;
+      if (deck.paused) return;
       this.setBuffering(true);
     });
     deck.addEventListener("loadedmetadata", () => {
-      if (deck !== this.activeDeck) return;
       this.updatePositionState();
       this.emit();
     });
     deck.addEventListener("ended", () => {
-      if (deck !== this.activeDeck) return;
-      if (this.crossfading) return;
       this.handleTrackEnded();
     });
     deck.addEventListener("error", () => {
-      if (deck !== this.activeDeck || !this.currentTrack) return;
+      if (!this.currentTrack) return;
       this.lastMediaError = deck.error ? `code${deck.error.code}` : "err";
       this.recoverCurrent("error");
     });
   }
 
   checkSilentPlayback() {
-    const deck = this.activeDeck;
+    const deck = this.deck;
     const decoded = deck.webkitAudioDecodedByteCount;
     if (typeof decoded !== "number" || this.errorRetrying) return;
     const now = Date.now();
@@ -183,21 +166,53 @@ export class OpusAudioEngine {
       this.silenceWatch = { id, decoded, since: now, time: deck.currentTime };
       return;
     }
-    // Same decoded count for 5s while the clock moved >3s = audio pipeline died (iOS session loss, bad segment).
     if (now - w.since > 5000 && deck.currentTime - w.time > 3 && !deck.paused) {
       this.silenceWatch = null;
-      const track = this.currentTrack;
-      const resumeAt = deck.currentTime;
-      deck.pause();
-      deck.src = `${this.streamUrlFor(track)}&reload=${now}`;
-      deck.addEventListener("loadedmetadata", () => { try { deck.currentTime = resumeAt; } catch {} }, { once: true });
-      this.setBuffering(true);
-      deck.play().catch(() => this.setBuffering(false));
+      this.recoverCurrent("silent");
     }
   }
 
-  // Re-resolve the stream on the edge and resume from the same position. Used for both media
-  // errors and stalls. Falls through to "skip to next" only after one refresh attempt failed.
+  revokeBlob() {
+    if (this.blobUrl) {
+      try { URL.revokeObjectURL(this.blobUrl); } catch {}
+      this.blobUrl = null;
+    }
+  }
+
+  // Controlled fallback only: downloads chunks up to MAX_BLOB_BYTES if progressive Range playback fails
+  async fetchAsBlobUrl(track, requestId) {
+    const parts = [];
+    let start = 0;
+    let total = Infinity;
+    let received = 0;
+    let type = "audio/mp4";
+    while (start < total) {
+      const r = await fetch(`${this.streamUrlFor(track)}&blob=1`, {
+        headers: { Range: `bytes=${start}-` },
+      });
+      if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status}`);
+      type = (r.headers.get("Content-Type") || type).split(";")[0];
+      const chunk = await r.arrayBuffer();
+      received += chunk.byteLength;
+      if (received > MAX_BLOB_BYTES) throw new Error("track too large for memory fallback");
+      parts.push(chunk);
+      if (requestId !== this.playRequestId || this.currentTrack?.id !== track.id) {
+        throw new Error("superseded");
+      }
+      if (r.status === 200) break;
+      const m = (r.headers.get("Content-Range") || "").match(/bytes (\d+)-(\d+)\/(\d+)/);
+      if (!m) break;
+      total = Number(m[3]);
+      if (total > MAX_BLOB_BYTES) throw new Error("track too large for memory fallback");
+      start = Number(m[2]) + 1;
+    }
+    return URL.createObjectURL(new Blob(parts, { type }));
+  }
+
+  // Ordered recovery pipeline:
+  // 1. Refresh normal progressive AAC stream URL on the edge and retry immediately.
+  // 2. Only if refreshed stream fails, use controlled Blob fallback (<=25MB).
+  // 3. Only after both fail, report diagnostic and skip (max 2 consecutive skips).
   async recoverCurrent(reason) {
     if (this.errorRetrying) return;
     const track = this.currentTrack;
@@ -206,11 +221,12 @@ export class OpusAudioEngine {
     const still = () => requestId === this.playRequestId && this.currentTrack?.id === track.id;
     this.setBuffering(false);
 
+    // Step 1: Refresh normal stream URL first (fast, low memory)
     if (!track.isLocal && this.retriedTrackId !== track.id) {
       this.retriedTrackId = track.id;
       this.errorRetrying = true;
       this.setBuffering(true);
-      if (!IS_IOS) this.webmFallback.add(track.id);
+      if (!IS_IOS && reason === "error") this.webmFallback.add(track.id);
       try {
         const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
         const resp = await fetch("/api/stream", {
@@ -219,12 +235,18 @@ export class OpusAudioEngine {
             "Content-Type": "application/json",
             ...(cookie ? { "X-YTM-Cookie": cookie } : {}),
           },
-          body: JSON.stringify({ id: track.id, prefer: this.webmFallback.has(track.id) ? "webm" : "mp4", refresh: true }),
+          body: JSON.stringify({
+            id: track.id,
+            prefer: this.webmFallback.has(track.id) ? "webm" : "mp4",
+            refresh: true,
+          }),
         });
         if (resp.ok && still()) {
-          const target = this.activeDeck;
+          const target = this.deck;
           const resumeAt = Number.isFinite(target.currentTime) ? target.currentTime : 0;
           target.pause();
+          target.muted = false;
+          target.volume = 1;
           target.src = `${this.streamUrlFor(track)}&refresh=${Date.now()}`;
           if (resumeAt > 1) {
             target.addEventListener(
@@ -234,34 +256,76 @@ export class OpusAudioEngine {
             );
           }
           this.bufferingSince = Date.now();
+          this.errorRetrying = false;
           await target.play();
           return;
         }
       } catch {}
       finally { this.errorRetrying = false; }
+      if (!still()) return;
     }
 
+    // Step 2: Controlled Blob fallback only if refreshed normal stream failed
+    if (!track.isLocal && this.blobTriedId !== track.id) {
+      this.blobTriedId = track.id;
+      this.errorRetrying = true;
+      this.setBuffering(true);
+      try {
+        const url = await this.fetchAsBlobUrl(track, requestId);
+        if (still()) {
+          const target = this.deck;
+          const resumeAt = Number.isFinite(target.currentTime) ? target.currentTime : 0;
+          target.pause();
+          this.revokeBlob();
+          this.blobUrl = url;
+          target.muted = false;
+          target.volume = 1;
+          target.src = url;
+          if (resumeAt > 1) {
+            target.addEventListener(
+              "loadedmetadata",
+              () => { try { target.currentTime = resumeAt; } catch {} },
+              { once: true }
+            );
+          }
+          this.bufferingSince = Date.now();
+          this.errorRetrying = false;
+          await target.play();
+          return;
+        }
+        try { URL.revokeObjectURL(url); } catch {}
+      } catch {}
+      finally { this.errorRetrying = false; }
+      if (!still()) return;
+    }
+
+    // Step 3: Both recovery attempts failed -> concise diagnostic + bounded skip
     if (!still()) return;
     this.setBuffering(false);
     this.consecutiveErrors += 1;
     let why = "";
     try {
-      const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, { headers: { Range: "bytes=0-65535" } });
-      if (!r.ok) why = `${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 90)}`;
-      else {
-        const buf = new Uint8Array(await r.arrayBuffer());
-        const tag = String.fromCharCode(...buf.slice(4, 8));
-        const hex = Array.from(buf.slice(0, 8)).map((b) => b.toString(16).padStart(2, "0")).join("");
-        why = `${r.status} ${(r.headers.get("Content-Type") || "").replace("audio/", "")} got ${buf.length}B cr=${r.headers.get("Content-Range") || "-"} ${tag === "ftyp" ? "ftyp-ok" : "BAD-HEAD:" + hex}`;
+      const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, {
+        headers: { Range: "bytes=0-1023" },
+      });
+      if (!r.ok) {
+        why = `${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 80)}`;
+      } else {
+        const itag = r.headers.get("X-Opus-Itag") || "?";
+        const codec = r.headers.get("X-Opus-Codec") || "?";
+        why = `${r.status} itag${itag}/${codec}`;
       }
-    } catch { why = "network error"; }
-    why = ` [${why} | media:${this.lastMediaError || "?"}]`;
+    } catch {
+      why = "network error";
+    }
+    const diag = ` [${why} | ${this.lastMediaError || reason}]`;
     if (!still()) return;
+
     if (this.consecutiveErrors <= 2 && this.hasNext()) {
-      this.onToast(`Stream unavailable${why} — trying next track`);
-      setTimeout(() => { if (still()) this.playNext(); }, 3500);
+      this.onToast(`Stream unavailable${diag} — trying next track`);
+      setTimeout(() => { if (still()) this.playNext(); }, 1800);
     } else {
-      this.onToast(`This stream is unavailable${why}`);
+      this.onToast(`Stream unavailable${diag}`);
     }
     this.emit();
   }
@@ -270,20 +334,14 @@ export class OpusAudioEngine {
     if (!("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
     const safeHandler = (action, fn) => {
-      try {
-        ms.setActionHandler(action, fn);
-      } catch {
-        // Unsupported action on older iOS
-      }
+      try { ms.setActionHandler(action, fn); } catch {}
     };
     safeHandler("play", () => this.resume());
     safeHandler("pause", () => this.pause());
     safeHandler("previoustrack", () => this.playPrev());
     safeHandler("nexttrack", () => this.playNext());
     safeHandler("seekto", (details) => {
-      if (typeof details.seekTime === "number") {
-        this.seekTo(details.seekTime);
-      }
+      if (typeof details.seekTime === "number") this.seekTo(details.seekTime);
     });
     safeHandler("seekbackward", (d) => this.seekTo(Math.max(0, this.currentTime - (d.seekOffset || 10))));
     safeHandler("seekforward", (d) => this.seekTo(Math.min(this.duration, this.currentTime + (d.seekOffset || 10))));
@@ -302,18 +360,14 @@ export class OpusAudioEngine {
           { src: art, sizes: "512x512", type: "image/jpeg" },
         ],
       });
-    } catch {
-      // Ignore metadata failures
-    }
+    } catch {}
   }
 
   updateMediaSessionState() {
     if (!("mediaSession" in navigator)) return;
     try {
       navigator.mediaSession.playbackState = this.isPlaying ? "playing" : "paused";
-    } catch {
-      // Ignore
-    }
+    } catch {}
     this.updatePositionState();
   }
 
@@ -325,19 +379,18 @@ export class OpusAudioEngine {
     try {
       navigator.mediaSession.setPositionState({
         duration: dur,
-        playbackRate: this.activeDeck.playbackRate || 1.0,
+        playbackRate: this.deck.playbackRate || 1.0,
         position: Math.min(pos, dur),
       });
-    } catch {
-      // Ignore
-    }
+    } catch {}
   }
 
   async playTrack(track, queue = null, startIndex = 0) {
     const requestId = ++this.playRequestId;
     this.errorRetrying = false;
-    this.unlockForIOS(true);
-    this.cancelCrossfade();
+    this.hasStartedTrack = false;
+    this.lastMediaError = null;
+    this.silenceWatch = null;
 
     if (Array.isArray(queue) && queue.length) {
       this.queue = [...queue];
@@ -359,6 +412,8 @@ export class OpusAudioEngine {
     this.store.setQueueSnapshot(this.queue, this.queueIndex);
     this.setBuffering(true);
     this.endHandledFor = null;
+    this.blobTriedId = null;
+    this.revokeBlob();
     this.retriedTrackId = null;
     this.prefetchedId = null;
     this.updateMediaSessionMetadata(activeTrack);
@@ -367,7 +422,6 @@ export class OpusAudioEngine {
     if (activeTrack.isLocal) {
       this.qualityLabel = "Local Audio";
     } else {
-      // Delay meta lookup slightly so the actual <audio> stream gets first priority on the edge
       const tid = activeTrack.id;
       setTimeout(() => {
         if (this.currentTrack?.id !== tid) return;
@@ -381,14 +435,11 @@ export class OpusAudioEngine {
             }
           })
           .catch(() => {});
-      }, 3000);
+      }, 2500);
     }
 
-    // Reuse the SAME activeDeck so iOS Safari keeps playing even when minimized/locked
-    const deck = this.activeDeck;
+    const deck = this.deck;
     deck.pause();
-    // Assigning a new src replaces the resource; avoid an empty-src load cycle
-    // that can emit spurious media errors and disrupt iOS background audio.
     deck.muted = false;
     deck.volume = 1;
     deck.preload = "auto";
@@ -402,7 +453,6 @@ export class OpusAudioEngine {
           this.onToast("Tap Play to start audio.");
         } else if (error?.name !== "AbortError") {
           this.lastMediaError = error?.name || "playfail";
-          // Stream failed to start (e.g. 502 / unsupported format): refresh once, then skip.
           this.recoverCurrent("start");
         }
       }
@@ -415,22 +465,20 @@ export class OpusAudioEngine {
   }
 
   async resume() {
-    this.unlockForIOS();
-    if (!this.activeDeck.src && this.currentTrack) {
+    if (!this.deck.src && this.currentTrack) {
       return this.playTrack(this.currentTrack, this.queue, this.queueIndex);
     }
+    this.deck.muted = false;
+    this.deck.volume = 1;
     try {
-      await this.activeDeck.play();
-    } catch {
-      // Ignore autoplay error
-    }
+      await this.deck.play();
+    } catch {}
     this.updateMediaSessionState();
     this.emit();
   }
 
   pause() {
-    this.cancelCrossfade();
-    this.activeDeck.pause();
+    this.deck.pause();
     this.updateMediaSessionState();
     this.emit();
   }
@@ -442,9 +490,8 @@ export class OpusAudioEngine {
 
   seekTo(seconds) {
     if (!Number.isFinite(seconds)) return;
-    this.cancelCrossfade();
     const clamped = Math.max(0, Math.min(seconds, this.duration || seconds));
-    this.activeDeck.currentTime = clamped;
+    this.deck.currentTime = clamped;
     this.updatePositionState();
     this.emit();
   }
@@ -491,17 +538,14 @@ export class OpusAudioEngine {
   async handleTrackEnded() {
     if (this.repeatMode === "one" && this.currentTrack) {
       this.endHandledFor = null;
-      this.activeDeck.currentTime = 0;
-      try {
-        await this.activeDeck.play();
-      } catch {}
+      this.deck.currentTime = 0;
+      try { await this.deck.play(); } catch {}
       return;
     }
     if (this.hasNext()) {
       await this.playNext();
     } else {
-      // Queue finished: stop instead of running a silent clock past the end of the audio.
-      this.activeDeck.pause();
+      this.deck.pause();
       this.updateMediaSessionState();
       this.emit();
     }
@@ -564,7 +608,6 @@ export class OpusAudioEngine {
     } catch {
       // Silent radio failure
     } finally {
-      // Radio queue fetching is independent of the active playback request.
       this.radioLoading = false;
     }
   }
@@ -572,73 +615,7 @@ export class OpusAudioEngine {
   prewarmNextTrack(nextTrack) {
     if (!nextTrack || nextTrack.isLocal || this.prefetchedId === nextTrack.id) return;
     this.prefetchedId = nextTrack.id;
-    // Warms Cloudflare Edge cache so locked iPhone handoff starts in <250ms
     fetch(`/api/stream?id=${encodeURIComponent(nextTrack.id)}&mode=meta&prefer=mp4`).catch(() => {});
-  }
-
-  cancelCrossfade() {
-    if (this.crossfadeRaf) clearInterval(this.crossfadeRaf);
-    this.crossfadeRaf = null;
-    this.crossfading = false;
-    this.crossfadeTargetId = null;
-    try {
-      this.spareDeck.pause();
-      this.spareDeck.volume = 1;
-    } catch {}
-    this.activeDeck.volume = 1;
-  }
-
-  async startDesktopCrossfade(nextIdx, fadeSec) {
-    if (this.crossfading) return;
-    const nextTrack = this.queue[nextIdx];
-    if (!nextTrack) return;
-
-    this.crossfading = true;
-    this.crossfadeTargetId = nextTrack.id;
-
-    const outgoing = this.activeDeck;
-    const incoming = this.spareDeck;
-    incoming.volume = 0;
-    incoming.src = this.streamUrlFor(nextTrack);
-    incoming.currentTime = 0;
-
-    try {
-      await incoming.play();
-    } catch {
-      this.crossfading = false;
-      this.crossfadeTargetId = null;
-      return;
-    }
-
-    // Swap active deck immediately (Spotify-style: UI transitions cleanly as new track enters)
-    this.activeDeck = incoming;
-    this.spareDeck = outgoing;
-    this.queueIndex = nextIdx;
-    this.store.addHistory(nextTrack);
-    this.store.setQueueSnapshot(this.queue, this.queueIndex);
-    this.updateMediaSessionMetadata(nextTrack);
-    this.ensureRadioQueue();
-    this.emit(true);
-
-    const fadeMs = Math.max(1000, fadeSec * 1000);
-    const t0 = performance.now();
-    const finish = () => {
-      clearInterval(this.crossfadeRaf);
-      outgoing.pause();
-      outgoing.volume = 1;
-      incoming.volume = 1;
-      this.crossfading = false;
-      this.crossfadeTargetId = null;
-      this.crossfadeRaf = null;
-    };
-    this.crossfadeRaf = setInterval(() => {
-      if (!this.crossfading) return clearInterval(this.crossfadeRaf);
-      const p = Math.min(1, (performance.now() - t0) / fadeMs);
-      const eased = p * p * (3 - 2 * p);
-      outgoing.volume = Math.max(0, Math.min(1, Math.cos((eased * Math.PI) / 2)));
-      incoming.volume = Math.max(0, Math.min(1, Math.sin((eased * Math.PI) / 2)));
-      if (p >= 1 || incoming.paused) finish();
-    }, 50);
   }
 
   setSleepTimer(minutes) {
@@ -658,44 +635,43 @@ export class OpusAudioEngine {
       tickCount += 1;
       if (!this.currentTrack) return;
 
-      // Sleep timer check
       if (this.sleepTimerEndMs > 0 && Date.now() >= this.sleepTimerEndMs) {
         this.sleepTimerEndMs = 0;
         this.pause();
         this.onToast("Sleep timer paused playback");
       }
 
-      // Stall watchdog: stuck buffering too long -> refresh the stream once, then give up and skip.
-      if (this.isBuffering && this.bufferingSince && !this.errorRetrying) {
+      // Separate startup (8s) vs mid-playback stall (12s) watchdogs
+      if (this.isBuffering && this.bufferingSince && !this.errorRetrying && this.deck.src) {
         const stuckFor = Date.now() - this.bufferingSince;
-        if (stuckFor > 25000 && this.activeDeck.src) {
+        const limit = this.hasStartedTrack ? STALL_TIMEOUT_MS : STARTUP_TIMEOUT_MS;
+        if (stuckFor > limit) {
           this.bufferingSince = Date.now();
-          this.recoverCurrent("stall");
+          this.recoverCurrent(this.hasStartedTrack ? "stall" : "startup_timeout");
         }
       }
 
-      // Guard: a finished/cancelled fade must never leave the playing deck quiet.
-      if (!this.crossfading) {
-        if (this.activeDeck.volume !== 1) this.activeDeck.volume = 1;
-        if (this.activeDeck.muted) this.activeDeck.muted = false;
-      }
+      // Always keep single deck unmuted and at full volume
+      if (this.deck.volume !== 1) this.deck.volume = 1;
+      if (this.deck.muted) this.deck.muted = false;
 
-      // Silent-playback watchdog: currentTime advances but WebKit decodes no new audio bytes.
-      if (this.isPlaying && !this.isBuffering && tickCount % 4 === 0) this.checkSilentPlayback();
+      // Silent-playback watchdog
+      if (this.isPlaying && !this.isBuffering && tickCount % 4 === 0) {
+        this.checkSilentPlayback();
+      }
 
       if (this.isPlaying) {
         const dur = this.duration;
         const pos = this.currentTime;
 
-        // Real end of audio: the element may never fire "ended" when its container duration is wrong.
         const kd = this.knownDuration;
         if (kd > 20 && pos >= kd - 0.3 && this.endHandledFor !== this.currentTrack.id) {
           this.endHandledFor = this.currentTrack.id;
           this.handleTrackEnded();
           return;
         }
-        const remaining = dur > 0 ? dur - pos : 999;
 
+        const remaining = dur > 0 ? dur - pos : 999;
         const nextIdx = this.getNextIndex();
         if (nextIdx >= 0 && remaining <= 18) {
           this.prewarmNextTrack(this.queue[nextIdx]);
