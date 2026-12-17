@@ -536,8 +536,8 @@ export async function onRequestGet({ request }) {
   const outHeaders = new Headers(CORS_HEADERS);
   outHeaders.set("Content-Type", activeResolved.mimeType || upstream.headers.get("Content-Type") || "audio/mp4");
   outHeaders.set("Accept-Ranges", "bytes");
-  // No browser caching of media ranges: cached partial 206s were being replayed after seeks/track changes.
-  outHeaders.set("Cache-Control", "private, no-cache, max-age=0");
+  // Keep this as-is: iOS Safari/AVFoundation rejects media (MEDIA_ERR_SRC_NOT_SUPPORTED) when this is no-cache/no-store.
+  outHeaders.set("Cache-Control", "private, max-age=1800");
   outHeaders.set("Vary", "Range");
   outHeaders.set("Access-Control-Expose-Headers", "X-Opus-Quality, X-Opus-Source, Content-Range, Content-Length");
   outHeaders.set("X-Opus-Quality", activeResolved.qualityLabel);
