@@ -167,6 +167,7 @@ export class OpusAudioEngine {
     });
     deck.addEventListener("error", () => {
       if (deck !== this.activeDeck || !this.currentTrack) return;
+      this.lastMediaError = deck.error ? `code${deck.error.code}` : "err";
       this.recoverCurrent("error");
     });
   }
@@ -245,10 +246,16 @@ export class OpusAudioEngine {
     this.consecutiveErrors += 1;
     let why = "";
     try {
-      const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, { headers: { Range: "bytes=0-1" } });
-      if (!r.ok) why = ` [${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 110)}]`;
-      else why = ` [server OK ${r.status} ${r.headers.get("Content-Type") || ""}; browser could not play it]`;
-    } catch { why = " [network error]"; }
+      const r = await fetch(`/api/stream?id=${encodeURIComponent(track.id)}`, { headers: { Range: "bytes=0-65535" } });
+      if (!r.ok) why = `${((await r.json())?.error || `HTTP ${r.status}`).slice(0, 90)}`;
+      else {
+        const buf = new Uint8Array(await r.arrayBuffer());
+        const tag = String.fromCharCode(...buf.slice(4, 8));
+        const hex = Array.from(buf.slice(0, 8)).map((b) => b.toString(16).padStart(2, "0")).join("");
+        why = `${r.status} ${(r.headers.get("Content-Type") || "").replace("audio/", "")} got ${buf.length}B cr=${r.headers.get("Content-Range") || "-"} ${tag === "ftyp" ? "ftyp-ok" : "BAD-HEAD:" + hex}`;
+      }
+    } catch { why = "network error"; }
+    why = ` [${why} | media:${this.lastMediaError || "?"}]`;
     if (!still()) return;
     if (this.consecutiveErrors <= 2 && this.hasNext()) {
       this.onToast(`Stream unavailable${why} — trying next track`);
@@ -394,6 +401,7 @@ export class OpusAudioEngine {
           this.setBuffering(false);
           this.onToast("Tap Play to start audio.");
         } else if (error?.name !== "AbortError") {
+          this.lastMediaError = error?.name || "playfail";
           // Stream failed to start (e.g. 502 / unsupported format): refresh once, then skip.
           this.recoverCurrent("start");
         }
