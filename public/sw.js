@@ -1,23 +1,7 @@
-const CACHE_NAME = "opus-web-shell-v5";
-const SHELL_ASSETS = [
-  "/",
-  "/index.html",
-  "/manifest.json",
-  "/css/styles.css",
-  "/js/store.js",
-  "/js/audio-engine.js",
-  "/js/app.js",
-  "/icons/apple-touch-icon.png",
-  "/icons/icon-192.png",
-  "/icons/icon-512.png",
-  "/icons/opus-mark-white.png",
-  "/icons/opus-mark-dark.png",
-];
+const CACHE_NAME = "opus-web-shell-v6";
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
-  );
+  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
@@ -37,18 +21,16 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET" || url.origin !== self.location.origin) {
     return;
   }
+  // Network-first so UI & audio fixes deploy immediately on iPhone Safari PWA
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const network = fetch(event.request)
-        .then((resp) => {
-          if (resp.ok) {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return resp;
-        })
-        .catch(() => cached);
-      return cached || network;
-    })
+    fetch(event.request)
+      .then((resp) => {
+        if (resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

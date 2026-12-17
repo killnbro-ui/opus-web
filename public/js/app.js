@@ -769,6 +769,15 @@ function renderMain() {
           <button class="switch ${s.lyricsEnabled ? "on" : ""}" data-toggle="lyricsEnabled" aria-label="Toggle Lyrics"></button>
         </div>
       </div>
+
+      <div class="settings-group glass">
+        <h3 class="settings-group-title">Diagnostics · Opus Web v1.5</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="diagStreamBtn" class="pill-action glass">Test Audio Stream</button>
+          <button id="forceReloadBtn" class="pill-action glass">Clear Cache & Reload</button>
+        </div>
+        <div id="diagOut" style="font-size:11.5px;color:var(--muted);margin-top:8px;word-break:break-word"></div>
+      </div>
     `;
 
     main.querySelectorAll("[data-set-theme]").forEach((b) =>
@@ -840,6 +849,35 @@ function renderMain() {
         fetchHome("all", true);
         renderMain();
         showToast("Signed out of YouTube Music");
+      });
+    }
+    const diagBtn = main.querySelector("#diagStreamBtn");
+    const diagOut = main.querySelector("#diagOut");
+    if (diagBtn && diagOut) {
+      diagBtn.addEventListener("click", async () => {
+        diagOut.textContent = "Testing Cloudflare Edge audio providers…";
+        try {
+          const cookie = store.getYtmCookie();
+          const r = await fetch("/api/stream?id=dQw4w9WgXcQ&mode=debug", {
+            headers: cookie ? { "X-YTM-Cookie": cookie } : {},
+          });
+          const d = await r.json();
+          diagOut.textContent = d.ok
+            ? `OK via ${d.source} (${d.qualityLabel}) · ${(d.attempts || []).join(" | ")}`
+            : `FAILED · ${(d.attempts || [d.error]).join(" | ")}`;
+        } catch (e) {
+          diagOut.textContent = `Error: ${e.message}`;
+        }
+      });
+    }
+    const reloadBtn = main.querySelector("#forceReloadBtn");
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", async () => {
+        if ("caches" in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+        location.reload();
       });
     }
   }
@@ -1410,7 +1448,7 @@ function wireEvents() {
 // Register Service Worker
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.register("/sw.js").then((reg) => reg.update()).catch(() => {});
   });
 }
 
