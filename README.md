@@ -27,3 +27,19 @@ A zero-cost browser & iPhone PWA port of **Opus**, designed for **background & l
 npm run dev
 ```
 Then open `http://localhost:8788` in your browser.
+
+
+## v1.1 stability update
+- Bounded YouTube player/probe requests so a blocked upstream cannot stall resolution indefinitely.
+- Reduced signed stream URL cache lifetime and ensured refreshed stream metadata is used for response headers.
+- Added track-request guards so late playback retries and radio responses cannot override a newer selection.
+- Reset the active media element cleanly between tracks and reduced unnecessary UI update frequency.
+- Added browser history support for tab and library-detail navigation, plus iOS viewport/safe-area hardening.
+
+
+## v1.2 playback stability fixes
+
+- Kept radio queue fetching independent from playback request IDs and retry state.
+- Removed forced empty-source `load()` cycles during track changes and stream refresh retries.
+- Increased the browser-private stream cache lifetime to 30 minutes; retained `Vary: Range`.
+- These are code-level fixes; background/lock-screen behavior still requires testing on physical iOS Safari devices.

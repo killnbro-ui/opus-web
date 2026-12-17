@@ -107,7 +107,10 @@ function applyTheme() {
 }
 
 // Navigation
-function setTab(tab) {
+function setTab(tab, push = true) {
+  if (push && (uiState.tab !== tab || uiState.libraryBucket)) {
+    history.pushState({ opus: true, tab, libraryBucket: null }, "", `#${tab}`);
+  }
   uiState.tab = tab;
   if (tab !== "library") uiState.libraryBucket = null;
 
@@ -203,6 +206,7 @@ async function fetchYtmPlaylists(force = false) {
 async function openYtmBucket(type, title, browseId = "") {
   const cookie = store.getYtmCookie();
   uiState.libraryBucket = type === "playlist" ? `ytm_pl:${browseId}` : `ytm_${type}`;
+  history.pushState({ opus: true, tab: "library", libraryBucket: uiState.libraryBucket }, "", `#library/${encodeURIComponent(uiState.libraryBucket)}`);
   uiState.ytmBucketTitle = title;
   uiState.ytmBucketTracks = [];
   uiState.ytmBucketLoading = true;
@@ -633,6 +637,7 @@ function renderMain() {
     main.querySelectorAll("[data-bucket]").forEach((el) => {
       el.addEventListener("click", () => {
         uiState.libraryBucket = el.dataset.bucket;
+        history.pushState({ opus: true, tab: "library", libraryBucket: uiState.libraryBucket }, "", `#library/${encodeURIComponent(uiState.libraryBucket)}`);
         renderMain();
       });
     });
@@ -923,8 +928,8 @@ function renderLibraryDetail(main, titleEl) {
   `;
 
   main.querySelector("#libBackBtn").addEventListener("click", () => {
-    uiState.libraryBucket = null;
-    renderMain();
+    if (history.state?.opus && history.state.libraryBucket) history.back();
+    else { uiState.libraryBucket = null; renderMain(); }
   });
   const playAll = main.querySelector("#libPlayAllBtn");
   if (playAll) playAll.addEventListener("click", () => engine.playTrack(tracks[0], tracks, 0));
@@ -1324,6 +1329,18 @@ function setNpTab(tab) {
 
 // Wire Static Events
 function wireEvents() {
+  if (!history.state?.opus) history.replaceState({ opus: true, tab: "home", libraryBucket: null }, "", location.pathname + location.search + "#home");
+  window.addEventListener("popstate", (event) => {
+    const state = event.state;
+    if (!state?.opus) {
+      uiState.libraryBucket = null;
+      setTab("home", false);
+      return;
+    }
+    uiState.libraryBucket = state.libraryBucket || null;
+    setTab(state.tab || "home", false);
+    if (uiState.tab === "library" && uiState.libraryBucket) renderMain();
+  });
   document.body.addEventListener("touchstart", () => engine.unlockForIOS(), { once: true, passive: true });
   document.body.addEventListener("click", () => engine.unlockForIOS(), { once: true });
 

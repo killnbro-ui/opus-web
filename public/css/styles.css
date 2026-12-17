@@ -61,7 +61,9 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  min-height: 100%;
   height: 100dvh;
+  min-height: 100svh;
   background: var(--bg);
   color: var(--text);
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
@@ -105,8 +107,10 @@ body.no-glass .glass {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-height: 0;
   max-width: 560px;
   margin: 0 auto;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* Top Bar */
@@ -170,7 +174,10 @@ body.no-glass .glass {
 /* Main Content */
 .main-view {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   padding: 4px 18px calc(168px + var(--safe-bottom));
 }
@@ -1205,4 +1212,15 @@ body.no-glass .glass {
   overflow: hidden;
   text-overflow: ellipsis;
   margin-top: 2px;
+}
+
+
+/* iOS Safari/PWA viewport and gesture hardening */
+html, body { overscroll-behavior: none; }
+button, input, .track-row, .nav-item { touch-action: manipulation; }
+.main-view, .lyrics-container, .queue-list { overscroll-behavior-y: contain; }
+@supports (-webkit-touch-callout: none) {
+  .app-shell { min-height: 0; }
+  .bottom-nav-wrap { bottom: max(12px, env(safe-area-inset-bottom)); }
+  .np-inner { min-height: 0; }
 }

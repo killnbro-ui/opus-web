@@ -38,6 +38,8 @@ export class OpusAudioEngine {
     this.crossfadeRaf = null;
     this.crossfadeTargetId = null;
     this.radioLoading = false;
+    this.playRequestId = 0;
+    this.errorRetrying = false;
 
     this.sleepTimerEndMs = 0;
     this.sleepInterval = null;
@@ -128,13 +130,14 @@ export class OpusAudioEngine {
       this.handleTrackEnded();
     });
     deck.addEventListener("error", async () => {
-      if (deck !== this.activeDeck || !this.currentTrack) return;
+      if (deck !== this.activeDeck || !this.currentTrack || this.errorRetrying) return;
       const track = this.currentTrack;
+      const requestId = this.playRequestId;
       this.isBuffering = false;
 
-      // Retry once via POST /api/stream refresh (passes YTM cookie if signed in) before skipping
       if (!track.isLocal && this.retriedTrackId !== track.id) {
         this.retriedTrackId = track.id;
+        this.errorRetrying = true;
         try {
           const cookie = this.store.getYtmCookie ? this.store.getYtmCookie() : "";
           const resp = await fetch("/api/stream", {
@@ -145,26 +148,30 @@ export class OpusAudioEngine {
             },
             body: JSON.stringify({ id: track.id, prefer: "mp4", refresh: true }),
           });
-          if (resp.ok && this.currentTrack?.id === track.id) {
-            this.activeDeck.muted = false;
-            this.activeDeck.volume = 1;
-            this.activeDeck.src = `${this.streamUrlFor(track)}&r=${Date.now()}`;
-            await this.activeDeck.play().catch(() => {});
-            this.emit();
+          if (resp.ok && requestId === this.playRequestId && this.currentTrack?.id === track.id) {
+            const target = this.activeDeck;
+            target.pause();
+            // Replace the source directly; do not force an empty-source reload.
+            target.src = `${this.streamUrlFor(track)}&refresh=${Date.now()}`;
+            await target.play();
             return;
           }
         } catch {}
+        finally { this.errorRetrying = false; }
       }
 
+      if (requestId !== this.playRequestId || this.currentTrack?.id !== track.id) return;
       this.consecutiveErrors += 1;
       if (this.consecutiveErrors <= 2 && this.hasNext()) {
         this.onToast("Stream unavailable — trying next track");
-        setTimeout(() => this.playNext(), 800);
+        setTimeout(() => {
+          if (requestId === this.playRequestId && this.currentTrack?.id === track.id) this.playNext();
+        }, 500);
       } else {
-        this.onToast("Audio stream blocked by YouTube on this edge — try connecting YouTube Music in Settings");
+        this.onToast("This stream is unavailable. Try another track or reconnect YouTube Music in Settings.");
       }
       this.emit();
-    });
+    });;
   }
 
   setupMediaSession() {
@@ -235,6 +242,8 @@ export class OpusAudioEngine {
   }
 
   async playTrack(track, queue = null, startIndex = 0) {
+    const requestId = ++this.playRequestId;
+    this.errorRetrying = false;
     this.unlockForIOS(true);
     this.cancelCrossfade();
 
@@ -282,16 +291,24 @@ export class OpusAudioEngine {
     }
 
     // Reuse the SAME activeDeck so iOS Safari keeps playing even when minimized/locked
-    this.activeDeck.muted = false;
-    this.activeDeck.volume = 1;
-    this.activeDeck.src = this.streamUrlFor(activeTrack);
-    this.activeDeck.muted = false;
-    this.activeDeck.volume = 1;
+    const deck = this.activeDeck;
+    deck.pause();
+    // Assigning a new src replaces the resource; avoid an empty-src load cycle
+    // that can emit spurious media errors and disrupt iOS background audio.
+    deck.muted = false;
+    deck.volume = 1;
+    deck.preload = "auto";
+    deck.src = this.streamUrlFor(activeTrack);
     try {
-      await this.activeDeck.play();
-    } catch {
-      this.isBuffering = false;
+      await deck.play();
+    } catch (error) {
+      if (requestId === this.playRequestId) {
+        this.isBuffering = false;
+        if (error?.name === "NotAllowedError") this.onToast("Tap Play to start audio.");
+        else this.onToast("Unable to start this track. Try again.");
+      }
     }
+    if (requestId !== this.playRequestId) return;
 
     this.updateMediaSessionState();
     this.ensureRadioQueue();
@@ -428,10 +445,12 @@ export class OpusAudioEngine {
     if (remaining > 2) return;
 
     this.radioLoading = true;
+    const sourceTrackId = cur.id;
     try {
-      const resp = await fetch(`/api/next?id=${encodeURIComponent(cur.id)}`);
+      const resp = await fetch(`/api/next?id=${encodeURIComponent(sourceTrackId)}`);
       if (!resp.ok) return;
       const data = await resp.json();
+      if (this.currentTrack?.id !== sourceTrackId) return;
       const seen = new Set(this.queue.map((t) => t.id));
       const added = (data.tracks || []).filter((t) => t.id && !seen.has(t.id));
       if (added.length) {
@@ -442,6 +461,7 @@ export class OpusAudioEngine {
     } catch {
       // Silent radio failure
     } finally {
+      // Radio queue fetching is independent of the active playback request.
       this.radioLoading = false;
     }
   }
@@ -574,7 +594,7 @@ export class OpusAudioEngine {
           this.updatePositionState();
         }
       }
-      this.emit();
+      if (tickCount % 4 === 0) this.emit();
     }, 250);
   }
 

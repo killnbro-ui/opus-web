@@ -112,7 +112,7 @@ function scoreFormat(fmt, preferMp4) {
 async function probeStreamUrl(streamUrl, ua) {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const timer = setTimeout(() => ctrl.abort(), 2200);
     const resp = await fetch(streamUrl, {
       headers: {
         "User-Agent": ua || IOS_UA,
@@ -154,16 +154,22 @@ async function resolveWithInnerTube(videoId, preferMp4, cookie, attempts) {
         "X-YouTube-Client-Version": spec.clientVer,
         ...(spec.tag === "TVHTML5_EMBED" || spec.tag === "WEB_EMBEDDED" ? authHeaders : {}),
       };
-      const resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          videoId,
-          context: ctx,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
-      });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5200);
+      let resp;
+      try {
+        resp = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+          method: "POST",
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            videoId,
+            context: ctx,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+        });
+      } finally { clearTimeout(timeout); }
       if (!resp.ok) {
         attempts.push(`${spec.tag}: http_${resp.status}`);
         continue;
@@ -363,7 +369,7 @@ async function resolveAudioStream(videoId, preferMp4, requestUrl, cookie = "", b
       new Response(JSON.stringify(resolved), {
         headers: {
           "Content-Type": "application/json",
-          "Cache-Control": "public, max-age=1500",
+          "Cache-Control": "public, max-age=300",
         },
       })
     );
@@ -469,7 +475,24 @@ export async function onRequestGet({ request }) {
     upstreamHeaders.Range = rangeHeader;
   }
 
-  let upstream = await fetch(resolved.url, { headers: upstreamHeaders });
+  let activeResolved = resolved;
+  const fetchStream = async (target, headers) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      return await fetch(target, { headers, signal: controller.signal });
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+  let upstream;
+  try {
+    upstream = await fetchStream(activeResolved.url, upstreamHeaders);
+  } catch (error) {
+    return jsonResponse({ error: error?.name === "AbortError" ? "Upstream stream timed out" : "Upstream stream unavailable" }, 504, {
+      "Cache-Control": "no-store",
+    });
+  }
   if (upstream.status === 403 || upstream.status === 410) {
     try {
       await upstream.body?.cancel();
@@ -480,13 +503,16 @@ export async function onRequestGet({ request }) {
         "Cache-Control": "no-store",
       });
     }
-    upstream = await fetch(freshRes.resolved.url, {
-      headers: {
-        "User-Agent": freshRes.resolved.ua,
+    activeResolved = freshRes.resolved;
+    try {
+      upstream = await fetchStream(activeResolved.url, {
+        "User-Agent": activeResolved.ua,
         Accept: "*/*",
         ...(rangeHeader ? { Range: rangeHeader } : {}),
-      },
-    });
+      });
+    } catch {
+      return jsonResponse({ error: "Refreshed stream timed out" }, 504, { "Cache-Control": "no-store" });
+    }
   }
 
   if (upstream.status >= 400) {
@@ -499,11 +525,12 @@ export async function onRequestGet({ request }) {
   }
 
   const outHeaders = new Headers(CORS_HEADERS);
-  outHeaders.set("Content-Type", resolved.mimeType || upstream.headers.get("Content-Type") || "audio/mp4");
+  outHeaders.set("Content-Type", activeResolved.mimeType || upstream.headers.get("Content-Type") || "audio/mp4");
   outHeaders.set("Accept-Ranges", "bytes");
-  outHeaders.set("Cache-Control", "private, max-age=3600");
-  outHeaders.set("X-Opus-Quality", resolved.qualityLabel);
-  if (resolved.source) outHeaders.set("X-Opus-Source", resolved.source);
+  outHeaders.set("Cache-Control", "private, max-age=1800");
+  outHeaders.set("Vary", "Range");
+  outHeaders.set("X-Opus-Quality", activeResolved.qualityLabel);
+  if (activeResolved.source) outHeaders.set("X-Opus-Source", activeResolved.source);
 
   const contentLength = upstream.headers.get("Content-Length");
   const contentRange = upstream.headers.get("Content-Range");
